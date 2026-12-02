@@ -73,7 +73,42 @@ namespace PstBuilder.Eml
                 if (string.IsNullOrEmpty(part.ContentId)) continue;
                 if (part.ContentType.MediaType.Equals("text", StringComparison.OrdinalIgnoreCase)) continue;
                 msg.Attachments.Add(ToAttachment(part, inline: true));
+                explicitAttachments.Add(part);
             }
+
+            // Every other leaf that is not a plain/HTML body (text/calendar, message/delivery-status, non-text
+            // parts with neither Content-Disposition nor Content-ID) was silently lost. Keep it as an attachment.
+            foreach (var part in mime.BodyParts.OfType<MimePart>())
+            {
+                if (explicitAttachments.Contains(part)) continue;
+                if (part is TextPart text && (text.IsPlain || text.IsHtml)) continue;
+                msg.Attachments.Add(ToAttachment(part, inline: false));
+            }
+
+            // message/rfc822 (an attached or forwarded e-mail) is a MessagePart, not a MimePart, so it was
+            // dropped too. Keep it by value as an .eml attachment holding the embedded message.
+            foreach (var part in mime.BodyParts.OfType<MessagePart>())
+            {
+                var embedded = part.Message;
+                if (embedded == null) continue;
+                msg.Attachments.Add(ToEmlAttachment(part, embedded));
+            }
+        }
+
+        private static AttachmentItem ToEmlAttachment(MessagePart part, MimeMessage embedded)
+        {
+            using var ms = new MemoryStream();
+            embedded.WriteTo(ms);
+            string? name = part.ContentDisposition?.FileName ?? part.ContentType?.Name;
+            if (string.IsNullOrEmpty(name))
+                name = (string.IsNullOrWhiteSpace(embedded.Subject) ? "attached message" : embedded.Subject) + ".eml";
+            return new AttachmentItem
+            {
+                FileName = name!,
+                Content = ms.ToArray(),
+                MimeType = "message/rfc822",
+                ContentId = part.ContentId,
+            };
         }
 
         private static AttachmentItem ToAttachment(MimePart part, bool inline)
