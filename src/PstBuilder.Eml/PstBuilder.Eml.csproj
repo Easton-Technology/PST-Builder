@@ -2,6 +2,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\PstBuilder\PstBuilder.csproj" />
+    <!-- A meeting request is a mail with a calendar file in it, which the calendar adapter reads. -->
+    <ProjectReference Include="..\PstBuilder.Pim\PstBuilder.Pim.csproj" />
   </ItemGroup>
 
   <ItemGroup>

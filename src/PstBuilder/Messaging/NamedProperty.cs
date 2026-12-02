@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text;
 using PstBuilder.Ltp;
 
@@ -40,6 +41,10 @@ namespace PstBuilder.Messaging
         /// <summary>A string-named property from raw value bytes.</summary>
         public static NamedProperty String(Guid set, string name, PropertyType type, byte[] data) =>
             new NamedProperty(set, null, name, type, data);
+
+        /// <summary>A string-named multi-valued Unicode string property, e.g. "Keywords" (the categories).</summary>
+        public static NamedProperty MultipleText(Guid set, string name, IReadOnlyList<string> values) =>
+            String(set, name, PropertyType.MultipleString, Property.EncodeMultipleUnicode(values));
 
         // Convenience constructors for numeric (LID) named properties — the common case.
         /// <summary>A numeric named Unicode string property.</summary>

@@ -1,0 +1,55 @@
+<Project>
+
+  <!--
+    Fork packaging: the repository keeps the upstream projects (PstBuilder, PstBuilder.Eml,
+    PstBuilder.Pim) as they are and ships them as ONE NuGet package, duplicati-pst-builder, which holds
+    the three assemblies. This file is imported for src/PstBuilder.All only (see Directory.Build.targets),
+    which upstream uses as a metapackage that merely depends on the three packages; here it is the
+    project that packs their assemblies instead. Nothing in the project files themselves differs from
+    upstream for this.
+  -->
+
+  <PropertyGroup>
+    <PackageId>duplicati-pst-builder</PackageId>
+    <Description>Write-once exporter that builds a Unicode (64-bit) Outlook PST from mailbox backups: mail (including raw .eml via MimeKit), contacts, calendar, tasks and notes. One-way; never reads or mutates existing PSTs. Maintained by Duplicati as a fork of PST Builder (https://github.com/ml-ls/PST-Builder).</Description>
+    <!-- The three assemblies go into the package; a symbol package goes with them. -->
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);IncludeLibraryAssemblies</TargetsForTfmSpecificContentInPackage>
+    <AllowedOutputExtensionsInPackageBuildOutputFolder>$(AllowedOutputExtensionsInPackageBuildOutputFolder);.pdb</AllowedOutputExtensionsInPackageBuildOutputFolder>
+  </PropertyGroup>
+
+  <!-- The referenced projects are packed, not depended on: without this each would become a package
+       dependency (PstBuilder, PstBuilder.Eml, PstBuilder.Pim), which is what the upstream metapackage does. -->
+  <ItemGroup>
+    <ProjectReference Update="@(ProjectReference)" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- What the packed assemblies need at run time, which the consumer of the package has to get:
+       the package dependencies of the three projects. -->
+  <ItemGroup>
+    <PackageReference Include="MimeKit" Version="4.17.0" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
+    <!-- 4.6.3 is the version MimeKit asks for; the core project itself is content with 4.5.5. -->
+    <PackageReference Include="System.Memory" Version="4.6.3" />
+    <PackageReference Include="System.Threading.Channels" Version="8.0.0" />
+  </ItemGroup>
+
+  <!-- Adds the assembly, the XML documentation and the symbols of each referenced project to
+       lib/<framework> of the package. -->
+  <Target Name="IncludeLibraryAssemblies" DependsOnTargets="ResolveReferences">
+    <ItemGroup>
+      <_PackedLibrary Include="@(ReferencePath)" Condition="'%(ReferencePath.ReferenceSourceTarget)' == 'ProjectReference'" />
+      <TfmSpecificPackageFile Include="@(_PackedLibrary)" PackagePath="lib/$(TargetFramework)" />
+      <TfmSpecificPackageFile Include="@(_PackedLibrary->'%(RootDir)%(Directory)%(Filename).xml')" PackagePath="lib/$(TargetFramework)" Condition="Exists('%(RootDir)%(Directory)%(Filename).xml')" />
+      <TfmSpecificPackageFile Include="@(_PackedLibrary->'%(RootDir)%(Directory)%(Filename).pdb')" PackagePath="lib/$(TargetFramework)" Condition="Exists('%(RootDir)%(Directory)%(Filename).pdb')" />
+    </ItemGroup>
+  </Target>
+
+  <!--
+    `dotnet publish` at the repository root (or on this project) produces the package. The SDK refuses
+    to publish a multi-targeted project without a framework, and there is nothing to publish for a
+    package anyway, so for the outer (all frameworks) build Pack runs in place of Publish.
+  -->
+  <Target Name="PackOnPublish" AfterTargets="Publish" DependsOnTargets="Pack" Condition="'$(TargetFramework)' == ''" />
+
+</Project>

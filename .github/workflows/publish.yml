@@ -1,9 +1,10 @@
 name: Publish to NuGet
 
-# Publishes the three packages when you publish a GitHub Release, or on manual dispatch.
+# Publishes the duplicati-pst-builder package when you publish a GitHub Release, or on manual dispatch.
 # Auth is NuGet Trusted Publishing (OIDC): no stored API key — GitHub's id-token is exchanged
 # for a short-lived NuGet key at publish time. Requires a Trusted Publishing policy on nuget.org
-# for owner "ml6719", repo "ml-ls/PST-Builder", workflow "publish.yml".
+# for repo "duplicati/PST-Builder", workflow "publish.yml", and the repository variable NUGET_USER
+# set to the nuget.org account that owns the policy.
 on:
   release:
     types: [published]
@@ -46,21 +47,15 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "Publishing version $V"
 
+      # Packs the three libraries into the one package, in ./artifacts.
       - name: Pack
-        run: |
-          for proj in \
-            src/PstBuilder/PstBuilder.csproj \
-            src/PstBuilder.Eml/PstBuilder.Eml.csproj \
-            src/PstBuilder.Pim/PstBuilder.Pim.csproj \
-            src/PstBuilder.All/PstBuilder.All.csproj; do
-            dotnet pack "$proj" -c Release -o artifacts -p:Version=${{ steps.ver.outputs.version }}
-          done
+        run: dotnet publish -p:Version=${{ steps.ver.outputs.version }}
 
       - name: NuGet login (Trusted Publishing / OIDC)
         uses: NuGet/login@v1
         id: login
         with:
-          user: ml6719
+          user: ${{ vars.NUGET_USER }}
 
       - name: Push to NuGet
         run: >

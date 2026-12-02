@@ -95,7 +95,7 @@ namespace PstBuilder.Tests.Ndb
                     ulong ib = BitConverter.ToUInt64(_file, e + 8);
                     ushort cb = BitConverter.ToUInt16(_file, e + 16);
                     ushort cRef = BitConverter.ToUInt16(_file, e + 18);
-                    Blocks[bid.Value] = new BbtLeafEntry(bid, ib, cb, cRef);
+                    Blocks[bid.Value & ~1UL] = new BbtLeafEntry(bid, ib, cb, cRef);
                 }
                 else
                 {
@@ -134,7 +134,7 @@ namespace PstBuilder.Tests.Ndb
         /// never encoded.</summary>
         public byte[] GetBlockData(Bid bid)
         {
-            var e = Blocks[bid.Value];
+            var e = Blocks[bid.Value & ~1UL]; // the lowest bit of a block id is not part of the id (MS-PST 2.2.2.2)
             var data = new byte[e.Cb];
             Array.Copy(_file, (int)e.Ib, data, 0, e.Cb);
             if (_file[513] == 0x01 && !bid.IsInternal) // NDB_CRYPT_PERMUTE, data block

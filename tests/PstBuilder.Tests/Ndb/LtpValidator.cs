@@ -19,6 +19,8 @@ namespace PstBuilder.Tests.Ndb
     {
         private readonly NdbRoundTripReader _ndb;
 
+        private const uint SearchActivityListNid = 0x201;
+
         public LtpValidator(byte[] file)
         {
             _ndb = new NdbRoundTripReader(file);
@@ -192,6 +194,15 @@ namespace PstBuilder.Tests.Ndb
             foreach (var node in _ndb.Nodes.Values)
             {
                 var subnodes = node.BidSub.Value != 0 ? ReadSubnodes(node.BidSub) : new Dictionary<uint, (Bid, Bid)>();
+                if (node.Nid.Value == SearchActivityListNid)
+                {
+                    // Not a heap: a plain array of the NIDs of the store's search folders.
+                    int length = node.BidData.Value != 0 ? ReadDataLeaves(node.BidData).Sum(b => b.Length) : 0;
+                    if (length % 4 != 0)
+                        throw new InvalidOperationException($"NID 0x{node.Nid.Value:X}: the search activity list is {length} bytes, not a whole number of NIDs.");
+                    continue;
+                }
+
                 if (node.BidData.Value != 0)
                     ValidateHnObject($"NID 0x{node.Nid.Value:X}", node.BidData, subnodes);
 
@@ -279,6 +290,13 @@ namespace PstBuilder.Tests.Ndb
                 case 0xBC: ValidatePc(who, blocks, maps, userRoot, subnodes); break;
                 case 0x7C: ValidateTc(who, blocks, maps, userRoot, subnodes); break;
                 case 0xB5: CollectBth(who, blocks, maps, new Hid(userRoot), out _); break; // bare BTH
+                case 0x9C:
+                    // The replication id map (NID 0xC01): the user root is a 4-byte item holding the HID
+                    // of a BTH from a 16-byte id to a NID.
+                    var pointer = ResolveHid(who, blocks, maps, new Hid(userRoot));
+                    Need(who, pointer, 4, "replication id map root");
+                    CollectBth(who, blocks, maps, new Hid(BitConverter.ToUInt32(pointer, 0)), out _);
+                    break;
                 default: throw new InvalidOperationException($"{who}: unknown bClientSig 0x{clientSig:X2}.");
             }
         }
@@ -503,11 +521,50 @@ namespace PstBuilder.Tests.Ndb
             return bytes;
         }
 
+        /// <summary>
+        /// The bytes a node occupies: the payload of every data block of the node and of all its
+        /// subnodes, recursively (<c>Data</c>), and the payload of the blocks that only hold the tree
+        /// together, XBLOCK/XXBLOCK and SLBLOCK/SIBLOCK (<c>Structure</c>).
+        /// </summary>
+        public (long Data, long Structure) StorageSize(uint nid)
+        {
+            var node = _ndb.Nodes[nid];
+            long data = 0, structure = 0;
+            Measure(node.BidData, node.BidSub, ref data, ref structure);
+            return (data, structure);
+        }
+
+        /// <summary>The raw payload of each data block of a node, for nodes that are not heaps.</summary>
+        public List<byte[]> RawBlocks(uint nid)
+        {
+            var node = _ndb.Nodes[nid];
+            return node.BidData.Value == 0 ? new List<byte[]>() : ReadDataLeaves(node.BidData);
+        }
+
+        private void Measure(Bid bidData, Bid bidSub, ref long data, ref long structure)
+        {
+            if (bidData.Value != 0) MeasureData(bidData, ref data, ref structure);
+            if (bidSub.Value == 0) return;
+            structure += _ndb.GetBlockData(bidSub).Length;
+            foreach (var kv in ReadSubnodes(bidSub))
+                Measure(kv.Value.data, kv.Value.sub, ref data, ref structure);
+        }
+
+        private void MeasureData(Bid bid, ref long data, ref long structure)
+        {
+            byte[] payload = _ndb.GetBlockData(bid);
+            if (!bid.IsInternal) { data += payload.Length; return; }
+            structure += payload.Length;
+            ushort cEnt = BitConverter.ToUInt16(payload, 2);
+            for (int i = 0; i < cEnt; i++)
+                MeasureData(new Bid(BitConverter.ToUInt64(payload, 8 + i * 8)), ref data, ref structure);
+        }
+
         // ---- block / subnode reassembly -------------------------------------------------------
 
         private List<byte[]> ReadDataLeaves(Bid bid)
         {
-            if (!_ndb.Blocks.ContainsKey(bid.Value))
+            if (!_ndb.Blocks.ContainsKey(bid.Value & ~1UL))
                 throw new InvalidOperationException($"BID 0x{bid.Value:X} not present in BBT.");
             byte[] payload = _ndb.GetBlockData(bid);
             if (!bid.IsInternal) return new List<byte[]> { payload };

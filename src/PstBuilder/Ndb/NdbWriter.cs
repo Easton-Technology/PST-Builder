@@ -60,7 +60,7 @@ namespace PstBuilder.Ndb
             if (_regionIndex >= PstConstants.MaxAMapRegions)
                 throw new NotSupportedException(
                     $"This PST reached the single-file limit of {PstConstants.MaxAMapRegions} AMap regions " +
-                    "(~3.4 GB). PstExportSession writing to a file path rolls into numbered parts automatically " +
+                    "(~47 GB). PstExportSession writing to a file path rolls into numbered parts automatically " +
                     "before this; hitting it means either a caller-owned output stream (Create(PstOutputStream), " +
                     "which cannot roll) or a single item larger than one part.");
 
@@ -79,6 +79,49 @@ namespace PstBuilder.Ndb
             if (_regionIndex >= PstConstants.FirstFPMapRegion &&
                 (_regionIndex - PstConstants.FirstFPMapRegion) % PstConstants.AMapsPerFPMap == 0)
                 _output.Append(AllocationMapBuilder.BuildFPMapPage((ulong)_output.Position));
+        }
+
+        /// <summary>
+        /// The state of the writer at one moment: enough to return to it (see <see cref="RollbackTo"/>).
+        /// </summary>
+        public readonly struct Mark
+        {
+            internal readonly long Position, RegionStart, CurAMapOffset, CbAMapFree, LastAMapIb;
+            internal readonly int BlockCount, NodeCount, RegionIndex, FMapCount, FreeSlotCount;
+            internal readonly ulong NextBlockBidRaw;
+
+            internal Mark(long position, long regionStart, long curAMapOffset, long cbAMapFree, long lastAMapIb,
+                int blockCount, int nodeCount, int regionIndex, int fmapCount, int freeSlotCount, ulong nextBlockBidRaw)
+            {
+                Position = position; RegionStart = regionStart; CurAMapOffset = curAMapOffset; CbAMapFree = cbAMapFree;
+                LastAMapIb = lastAMapIb; BlockCount = blockCount; NodeCount = nodeCount; RegionIndex = regionIndex;
+                FMapCount = fmapCount; FreeSlotCount = freeSlotCount; NextBlockBidRaw = nextBlockBidRaw;
+            }
+        }
+
+        /// <summary>Records the current state, to return to if what is written next has to be undone.</summary>
+        public Mark CreateMark() => new Mark(_output.Position, _regionStart, _curAMapOffset, _cbAMapFree, _lastAMapIb,
+            _bbtEntries.Count, _nodes.Count, _regionIndex, _fmaps.Count, _regionFreeSlots.Count, _nextBlockBidRaw);
+
+        /// <summary>
+        /// Undoes everything written since <paramref name="mark"/>: the blocks and nodes are forgotten and
+        /// the output is cut back, so an item that failed halfway leaves nothing behind. A map page of a
+        /// region that was closed in between is written again when that region closes the next time.
+        /// </summary>
+        public void RollbackTo(Mark mark)
+        {
+            if (_finalized) throw new InvalidOperationException("Cannot roll back a finalized file.");
+            _bbtEntries.RemoveRange(mark.BlockCount, _bbtEntries.Count - mark.BlockCount);
+            _nodes.RemoveRange(mark.NodeCount, _nodes.Count - mark.NodeCount);
+            _fmaps.RemoveRange(mark.FMapCount, _fmaps.Count - mark.FMapCount);
+            _regionFreeSlots.RemoveRange(mark.FreeSlotCount, _regionFreeSlots.Count - mark.FreeSlotCount);
+            _nextBlockBidRaw = mark.NextBlockBidRaw;
+            _regionStart = mark.RegionStart;
+            _curAMapOffset = mark.CurAMapOffset;
+            _cbAMapFree = mark.CbAMapFree;
+            _lastAMapIb = mark.LastAMapIb;
+            _regionIndex = mark.RegionIndex;
+            _output.TruncateTo(mark.Position);
         }
 
         /// <summary>Streams a block (assigning its BID) and returns the BID.</summary>

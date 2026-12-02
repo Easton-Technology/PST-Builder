@@ -20,6 +20,8 @@ namespace PstBuilder.Messaging
         public static readonly Guid Address = new Guid("00062004-0000-0000-C000-000000000046");
         /// <summary>PSETID_Appointment (calendar).</summary>
         public static readonly Guid Appointment = new Guid("00062002-0000-0000-C000-000000000046");
+        /// <summary>PSETID_Meeting (meeting requests and their answers).</summary>
+        public static readonly Guid Meeting = new Guid("6ED8DA90-450B-101B-98DA-00AA003F1305");
         /// <summary>PSETID_Task (tasks).</summary>
         public static readonly Guid Task = new Guid("00062003-0000-0000-C000-000000000046");
         /// <summary>PSETID_Note (sticky notes).</summary>

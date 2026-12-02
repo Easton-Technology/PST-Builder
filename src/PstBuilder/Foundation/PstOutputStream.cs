@@ -93,6 +93,19 @@ namespace PstBuilder.Foundation
             _stream.Seek(resume, SeekOrigin.Begin);
         }
 
+        /// <summary>
+        /// Drops everything written at or after <paramref name="position"/> and continues appending from
+        /// there. Used to undo an item that failed halfway, so the file never holds half of it.
+        /// </summary>
+        public void TruncateTo(long position)
+        {
+            if (position < 0 || position > _position)
+                throw new ArgumentOutOfRangeException(nameof(position), "Can only truncate to a position already written.");
+            _stream.SetLength(position);
+            _stream.Seek(position, SeekOrigin.Begin);
+            _position = position;
+        }
+
         /// <summary>Flushes the underlying stream.</summary>
         public void Flush() => _stream.Flush();
 

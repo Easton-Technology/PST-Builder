@@ -198,10 +198,11 @@ internal sealed class Generator
     }
 
     /// <summary>
-    /// One UNSPLIT file grown to ~<paramref name="targetMb"/> MB with the full item variance (folders,
+    /// A mailbox grown to ~<paramref name="targetMb"/> MB with the full item variance (folders,
     /// contacts, calendar, tasks, notes, and mail with real attachments), for testing large / >2 GB PSTs.
     /// Adds the PIM set once, then streams attachment-bearing mail into Archive folders until the written
-    /// size reaches the target.
+    /// size reaches the target. It is one file up to the single-file limit (~47 GB); above that the
+    /// export rolls over into numbered parts on its own, which is how that roll-over is tested.
     /// </summary>
     public void RunSize(int targetMb)
     {
@@ -220,19 +221,22 @@ internal sealed class Generator
 
             // Bulk attachment-bearing mail across dated archive folders until we hit the target size.
             int year = 2015, batch = 0;
-            while (session.Position < target)
+            // The total across parts: the position of the current part starts over at each roll-over,
+            // so measuring that would never reach a target above the single-file limit.
+            while (session.TotalBytesWritten < target)
             {
                 string folder = $"Archive/{year + (batch % 10)}";
                 AddMail(session, folder, 50, 50, 600_000); // 50 msgs, all with ~600 KB attachments
                 batch++;
                 if (batch % 4 == 0)
-                    Console.WriteLine($"  … {session.Position / 1_048_576.0:F0} MB written");
+                    Console.WriteLine($"  … {session.TotalBytesWritten / 1_048_576.0:F0} MB written");
             }
-            session.Complete();
+            var result = session.Complete();
+            sw.Stop();
+            foreach (var part in result.Parts)
+                Console.WriteLine($"  {Path.GetFileName(part.Name)}: {new FileInfo(part.Name).Length / 1_048_576.0:F1} MB");
+            Console.WriteLine($"  {result.Parts.Count} file(s) in {sw.Elapsed.TotalSeconds:F1}s");
         }
-        sw.Stop();
-        var info = new FileInfo(_outputPath);
-        Console.WriteLine($"  Size: {info.Length / 1_048_576.0:F1} MB  ({info.Length:N0} bytes)  in {sw.Elapsed.TotalSeconds:F1}s");
     }
 
     /// <summary>Smallest possible file: 3 plain messages, no attachments, no PIM. Isolates format from size.</summary>

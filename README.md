@@ -1,7 +1,15 @@
 # PST Builder
 
-[![CI](https://github.com/ml-ls/PST-Builder/actions/workflows/ci.yml/badge.svg)](https://github.com/ml-ls/PST-Builder/actions/workflows/ci.yml)
+[![CI](https://github.com/duplicati/PST-Builder/actions/workflows/ci.yml/badge.svg)](https://github.com/duplicati/PST-Builder/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+> **This is a fork.** The original PST Builder is developed at
+> [github.com/ml-ls/PST-Builder](https://github.com/ml-ls/PST-Builder) and published on NuGet as
+> [`PstBuilder`](https://www.nuget.org/packages/PstBuilder). This fork is maintained by
+> [Duplicati](https://github.com/duplicati) and published as the single package
+> [`duplicati-pst-builder`](https://www.nuget.org/packages/duplicati-pst-builder). What differs from the
+> original is listed in [Changes in this fork](#changes-in-this-fork); everything else on this page
+> describes both.
 
 **PST Builder turns a mailbox backup — emails, contacts, calendar, tasks, and notes — into a single
 Unicode (64-bit) `.pst` file that Microsoft Outlook opens straight away.** No repair prompt, no import
@@ -11,7 +19,8 @@ It builds PSTs from scratch, one direction, one time: it writes a brand-new file
 or mutates an existing one. Think *export*, not *sync*.
 
 > Quick naming note: the product is **PST Builder**, but in code everything lives under `PstBuilder`
-> (assemblies `PstBuilder.dll`, `PstBuilder.Eml`, `PstBuilder.Pim`).
+> (assemblies `PstBuilder.dll`, `PstBuilder.Eml.dll`, `PstBuilder.Pim.dll`, which this fork ships
+> together in one package).
 
 > **First time here?** Pop open [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — a plain-English,
 > no-jargon tour of how the whole thing fits together. Every source file also opens with an "In plain
@@ -24,14 +33,14 @@ way from a 3-message file up to a **3 GB single file — past the 2 GB boundary*
 writers. The folder tree, mail (with **HTML bodies and attachments that actually open**), contacts,
 calendar (recurring appointments included), tasks, and notes all show up correctly.
 
-Behind that, **70 automated tests** keep everything honest: CRCs checked against the spec's own vectors,
+Behind that, **153 automated tests** keep everything honest: CRCs checked against the spec's own vectors,
 round-trips for every structure (NBT/BBT/AMap/PMap/FMap/FPMap, PC/TC/data-tree/heap), full store +
 EML/PIM wiring, streamed-vs-buffered attachment equivalence, and a strict re-reader that re-parses the
 files we generate and re-validates them from scratch.
 
-The only thing `scanpst` still grumbles about is two **cosmetic advisory** lines (a message-size
-recompute and a deprecated search-folder note) that Outlook quietly recomputes on open — neither blocks
-opening or reading. The full story is in [Two harmless `scanpst` notes](#two-harmless-scanpst-notes).
+Microsoft's own Inbox Repair Tool agrees: `scanpst` gives a generated file the same verdict it gives a
+store Outlook created itself, with nothing flagged in its log. See
+[What `scanpst` says](#what-scanpst-says).
 
 ## Quick start
 
@@ -63,6 +72,8 @@ using var session = PstExportSession.Create("mailbox.pst");
 // Hand items in from any number of producer threads:
 session.AddEml("Inbox", emlBytes, receivedUtc);        // a raw RFC822 email
 session.AddEml("Archive/2024", otherEmlBytes);
+session.AddEmlFile("Inbox", emlPath, null, null, null); // an .eml on disk; large attachments are streamed
+session.SetSpecialFolder("Inbox", SpecialFolder.Inbox); // Outlook treats the folder as its Inbox
 session.AddVcard("Contacts", vcardBytes);              // a contact
 session.AddIcal("Calendar", icsBytes);                 // appointment (VEVENT) or task (VTODO)
 
@@ -123,29 +134,25 @@ using var session = PstExportSession.Create("mailbox.pst", progress: progress, p
 ## Using the library
 
 PST Builder is a class library — a set of DLLs your app references and calls. The heart of it is
-`PstBuilder.dll`, which **multi-targets `netstandard2.0` and `net8.0`**. That netstandard build means you
-can use it from **.NET Framework 4.6.1+**, **.NET Core**, and **.NET 5–9**; anyone on .NET 8+
-automatically gets the `net8.0` build (in-box `Span`/`Channels`, no extra compatibility packages). The
-`.eml` and PIM adapters are separate optional DLLs that target the same way.
+`PstBuilder.dll`, which **multi-targets `netstandard2.0` and `net8.0`**. That netstandard build means you can use it from
+**.NET Framework 4.6.1+**, **.NET Core**, and **.NET 5 and later**; anyone on .NET 8+ automatically gets
+the `net8.0` build (in-box `Span`/`Channels`, no extra compatibility packages). The `.eml` and PIM
+adapters are DLLs of their own that target the same way. This fork's package holds all three, so it
+depends on MimeKit.
 
 There are three ways to pull it in — pick whichever suits you:
 
 ```xml
 <!-- 1. Project reference — you've got the source in your solution -->
 <ItemGroup>
-  <ProjectReference Include="..\PstBuilder\src\PstBuilder\PstBuilder.csproj" />
-  <ProjectReference Include="..\PstBuilder\src\PstBuilder.Eml\PstBuilder.Eml.csproj" /> <!-- optional -->
+  <ProjectReference Include="..\PST-Builder\src\PstBuilder\PstBuilder.csproj" />
+  <ProjectReference Include="..\PST-Builder\src\PstBuilder.Eml\PstBuilder.Eml.csproj" /> <!-- optional -->
 </ItemGroup>
 ```
 
 ```bash
-# 2. NuGet — the usual choice
-dotnet add package PstBuilder         # dependency-light core
-dotnet add package PstBuilder.Eml     # optional .eml adapter (pulls in MimeKit)
-dotnet add package PstBuilder.Pim     # optional .vcf/.ics adapter (no deps)
-
-# …or grab the lot in one go:
-dotnet add package PstBuilder.All     # core + both adapters, batteries included
+# 2. NuGet — the usual choice: the writer and both adapters in one package
+dotnet add package duplicati-pst-builder
 ```
 
 ```xml
@@ -155,7 +162,7 @@ dotnet add package PstBuilder.All     # core + both adapters, batteries included
 </ItemGroup>
 ```
 
-From there it's just the API — the namespaces mirror the assemblies (`PstBuilder.Messaging`,
+From there it's just the API — the namespaces are the same as in the original (`PstBuilder.Messaging`,
 `PstBuilder.Eml`, `PstBuilder.Pim`), so head back to [Quick start](#quick-start). The `samples/`
 projects are runnable EXEs that show all of this in action; just remember the thing *you* ship is the
 DLL, not an EXE.
@@ -245,10 +252,25 @@ trailing file left by the crash is detected and overwritten on resume, never mis
 
 | Item | How |
 |------|-----|
-| **Mail** | HTML + plain-text body, sender, recipients, dates, flags. `cid:` inline images are stored as inline attachments (MHTML-ref). |
+| **Mail** | HTML + plain-text body, sender, To/Cc/Bcc recipients, dates, read state, importance, sensitivity, categories, follow-up flag, internet message id. `cid:` inline images are stored as inline attachments (MHTML-ref). |
+| **Standard folders** | A folder can be given the role of the Inbox, Outbox, Sent Items, Deleted Items, Drafts, Calendar, Contacts, Tasks, Notes or Journal (`SetSpecialFolder`), whatever its name, so Outlook treats it as that folder. |
+| **Drafts and sent mail** | A draft (`IsDraft`) opens for editing; mail sent by the mailbox owner is marked as such (`IsFromMe`). |
+| **Conversations** | The conversation topic and index, `In-Reply-To` and `References`, so Outlook groups a thread. Mail without a conversation index is grouped through the first message its `References` name. |
+| **Internet headers** | The headers a message arrived with (`TransportHeaders`), shown by Outlook under the message's properties. |
+| **Attached messages** | A message attached to a message (`message/rfc822`) is stored as a message inside the attachment (`AttachmentItem.EmbeddedMessage`), which Outlook opens as an item, with its own recipients and attachments. |
+| **Replying** | The sender and every recipient carry an address type, an entry id and a search key, so Reply and Reply All address the right people; a `Reply-To` header is honoured (`MessageItem.ReplyTo`). |
+| **Signed and encrypted mail** | An S/MIME message keeps its protected content as Outlook stores it (`IPM.Note.SMIME`, `IPM.Note.SMIME.MultipartSigned`): Outlook checks the signature, or decrypts, when the message is opened. |
+| **Meeting requests** | A mail with an invitation, a cancellation or an answer (`text/calendar`) is stored as a meeting item with the properties of the appointment it is about. Outlook recognises it as a request; having Outlook add it to a calendar has not been confirmed. |
+| **TNEF** | A `winmail.dat` part is opened up into the attachments it wraps; one that cannot be read is kept as a file. |
+| **Inline pictures** | A picture the HTML body shows is stored as a hidden attachment, so it is not listed as a file. |
+| **Distribution lists** | A contact group with its members, by address (`DistributionListItem`). |
 | **Attachments** | Real bytes stored in the message's subnode tree (`MSGFLAG_HASATTACH` set); `PidTagAttachSize` is computed exactly the way Outlook does, so attachments open in their apps. Supply by value (`byte[]`) or **streamed** (`AttachmentItem.FromFile`/`FromStream`) for large files. |
 | **Contacts / Calendar / Tasks / Notes** | Built from **named properties** (property-set GUID + LID/name) with a real **Name-to-ID map**, so each folder gets its type-specific Outlook view. |
-| **Recurring appointments** | Daily/weekly/monthly/yearly + interval + end rule, serialized to `PidLidAppointmentRecur` (MS-OXOCAL). No per-instance exceptions yet. |
+| **Appointments and meetings** | Start, end, all-day, location, plain and HTML body, busy status, reminder, importance, sensitivity and categories. A meeting has its organizer and its required, optional and resource attendees, and the mailbox owner's answer. |
+| **Time zones** | An appointment carries the zone it was made in (`PstTimeZone`), so a repeating appointment stays at the same local time when the clocks change. A repeating appointment without a zone is laid out in UTC. |
+| **Recurring appointments** | Daily/weekly/monthly/yearly + interval + end rule, by day of the month or by "the second Tuesday" / "the last Friday", serialized to `PidLidAppointmentRecur` (MS-OXOCAL). Occurrences can be deleted, or moved and given another subject and location; other changes to a single occurrence (its body, its attendees) are not carried over. |
+| **Contacts** | Name parts, company, department, job title, three e-mail addresses, business/home/mobile/other phones and fax, business, home and other address, birthday, anniversary, web page, IM address, picture, notes and categories. No distribution lists. |
+| **Tasks** | Status, percent complete, start, due and completion date, reminder, recurrence, importance, sensitivity and categories. |
 | **Large folders** | Thousands of messages per folder — the Table Context row matrix spills to a row-aligned subnode and the Row-ID index becomes a multi-level BTH. |
 
 ## How it works under the hood
@@ -273,17 +295,21 @@ contents-table rows stick around. Peak memory tracks item **count**, not mailbox
 
 ## File size, splitting, and compression
 
-- **Single files** are supported up to **~3.4 GB** (`PstConstants.MaxAMapRegions`). Bigger single files
-  are possible but would need one more allocation-map interval confirmed against Outlook (see the FPMap
-  note in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
+- **Single files** are supported up to **about 47 GB** (`PstConstants.MaxAMapRegions`), just under the
+  50 GB at which Outlook stops accepting a data file. A 20 GB single file, which crosses the allocation-map
+  boundaries at 2, 10 and 18 GB, opens in Outlook and scans clean; larger files follow the same rule but
+  have not been opened in Outlook.
+- **A single attachment, and a single message, can be at most about 2 GB**: the format states their sizes
+  as signed 32-bit numbers. A larger one is refused before anything is written.
 - **A large import never fails on size.** A file-backed session (`Create(path)` / `Pst.Create`) stays a
   single file for ordinary exports, but if the data would cross the single-file limit it **automatically
-  rolls into numbered parts** (`name.pst`, `name-002.pst`, …) rather than throwing. So you can point a
-  10 GB import at a plain `Create` and just get several standalone PSTs — `Complete()` returns one
+  rolls into numbered parts** (`name.pst`, `name-002.pst`, …) rather than throwing, at 44 GB unless you
+  choose a smaller part size. So you can point a 100 GB import at a plain `Create` and just get several
+  standalone PSTs — `Complete()` returns one
   `PstPart` per file. (The one exception is a caller-owned output stream, `Create(PstOutputStream)`, which
   can't open new files and so still hits the hard limit.)
 - **Choosing the part size:** `PstExportSession.CreateSplit(path, maxBytesPerFile)` rolls over at a
-  threshold *you* pick (still clamped below the ~3.4 GB ceiling); each part is a standalone PST.
+  threshold *you* pick (still clamped below the single-file ceiling); each part is a standalone PST.
 - **Optional background compression.** The PST format itself has no general/whole-file compression —
   attachments and data are stored as-is (Outlook's own PSTs are the same). But every file-backed factory
   (`Create`, `CreateSplit`, `CreateResumable`, `Resume`) takes a `compress: true` flag: each part is zipped
@@ -305,43 +331,145 @@ contents-table rows stick around. Peak memory tracks item **count**, not mailbox
    (multi-level), Property Context (PC), Table Context (TC) with in-heap and spilled row matrices.
 4. **Messaging model** (`src/PstBuilder/Messaging`) — Store → Folder → Message → {Recipients,
    Attachments} graph, message-store/folder/skeleton builders, Name-to-ID map, EntryIDs.
-5. **Adapters & driver** — `PstBuilder.Eml` (raw `.eml` via MimeKit, kept out of the core),
-   `PstBuilder.Pim` (`.vcf`/`.ics`, no third-party deps), and `PstExportSession` (the push-based,
-   thread-safe, memory-bounded, optionally-splitting ingestion pipeline).
+5. **Adapters & driver** — `PstBuilder.Eml` (raw `.eml` via MimeKit), `PstBuilder.Pim`
+   (`.vcf`/`.ics`, no third-party deps), and `PstExportSession` (the push-based, thread-safe,
+   memory-bounded, optionally-splitting ingestion pipeline).
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the plain-English version of each layer.
 
-## Two harmless `scanpst` notes
+## What `scanpst` says
 
-Run Microsoft's `scanpst.exe` over a generated file and it prints two advisory (`!!`) lines. Neither
-stops Outlook opening or reading the file:
+Run Microsoft's `scanpst.exe` over a generated file and it reports "Only minor inconsistencies were
+found in this file", with no flagged (`!!` or `??`) lines in its log. That is exactly what it reports
+for an empty store created by Outlook itself, so it is the tool's baseline, not a finding about the file.
 
-- **`Contents Table … row doesn't match sub-object`** — Outlook and `scanpst` treat `PidTagMessageSize`
-  as a *computed* property and recompute it from physical storage. That internal formula varies even
-  across Outlook's own messages, so the cached value can't be made byte-identical. We store a realistic
-  value (so the Outlook Size column looks right) and `scanpst` recomputes anyway.
-- **`SAL missing entry (nid=2223)`** — deprecated search-folder bookkeeping. Our search nodes match a
-  real Outlook store node-for-node; the leftover is internal search state that Outlook rebuilds on open.
+Getting there took four things, each established by comparing a generated file with what `scanpst`
+writes when it repairs one:
 
-`PidTagAttachSize`, on the other hand, **is** reproduced exactly (the Σ of the attachment's property
-value bytes), so attachments are never flagged or dropped.
+- **`PidTagMessageSize` is the number of data bytes the message occupies**: the payload of every data
+  block of its property context and of all its subnodes (recipient table, attachment table, attachments,
+  spilled values). `scanpst` recomputes it and reports `row doesn't match sub-object` on any difference,
+  so the writer measures what it stages instead of estimating.
+- **The search activity list (NID 0x201) names the search root folder**, or `scanpst` reports
+  `SAL missing entry (nid=2223)`.
+- **The store has a replication id map (NID 0xC01)**, empty as in a store Outlook creates, or `scanpst`
+  reports `HMP not found - creating`.
+- **An item without recipients has no "To" property**; `scanpst` removes an empty one.
+
+`PidTagAttachSize` is the Σ of the attachment's property value bytes, which `scanpst` accepts.
+
+The scripts in [tools/outlook-check](tools/outlook-check/README.md) run this check, and an Outlook
+read-back, against a Windows machine with Outlook.
 
 ## Project layout
 
 ```
 src/PstBuilder            core library        (netstandard2.0 + net8.0, MIT)
-src/PstBuilder.Eml        .eml adapter        (netstandard2.0 + net8.0, MimeKit)
+src/PstBuilder.Eml        .eml adapter        (netstandard2.0 + net8.0, MimeKit; reads calendar files with PstBuilder.Pim)
 src/PstBuilder.Pim        .vcf/.ics adapter   (netstandard2.0 + net8.0, no deps)
-src/PstBuilder.All        convenience metapackage (core + both adapters)
+src/PstBuilder.All        the package         (packs the three assemblies as duplicati-pst-builder)
+build/SinglePackage.targets  how the one package is put together
 tests/PstBuilder.Tests    xUnit tests         (net9.0)
 samples/PstBuilder.Sample console sample      (net9.0)
 samples/PstBuilder.LargeTest large-file / item-variance generator (net9.0)
 ```
 
-Shared package metadata and the multi-target settings live in `Directory.Build.props` /
-`Directory.Build.targets`, so each project only sets its own `PackageId`/`Description`. `dotnet pack -c
-Release` builds NuGet packages for the four packable projects (the three libraries also get a `.snupkg`
-symbol package); the tests and samples are marked non-packable.
+The projects are the ones of the original, and their project files are the original's except for one
+added reference (`PstBuilder.Eml` uses `PstBuilder.Pim` to read meeting requests). What makes one
+package out of them is kept apart, in `Directory.Build.targets` and `build/SinglePackage.targets`: the
+three libraries are not packed on their own, and `src/PstBuilder.All`, a package of dependencies in the
+original, packs their assemblies, XML docs and symbols instead. The tests and samples are marked
+non-packable and non-publishable.
+
+## Publishing the package
+
+Run this in the repository root:
+
+```bash
+dotnet publish
+```
+
+It builds the three libraries for both target frameworks in Release and writes
+`artifacts/duplicati-pst-builder.<version>.nupkg` with the symbols inside it; `dotnet pack` does the same. The version comes from `Directory.Build.props` (override it with `-p:Version=1.2.3`). Push the
+result with `dotnet nuget push artifacts/duplicati-pst-builder.<version>.nupkg --source https://api.nuget.org/v3/index.json --api-key <key>`.
+
+## Changes in this fork
+
+Compared with the original [PST Builder](https://github.com/ml-ls/PST-Builder) 1.3.0:
+
+- **One package.** The assemblies of `PstBuilder`, `PstBuilder.Eml` and `PstBuilder.Pim` ship together
+  in the single package `duplicati-pst-builder`, in place of the original's four packages. The projects,
+  assembly names and namespaces are the original's, so code written against it compiles as it is.
+- **Importance and sensitivity** are properties of a message (`MessageItem.Importance`,
+  `MessageItem.Sensitivity`) and reach both the message and the folder's message list; the original
+  always wrote "normal".
+- **Categories** (`MessageItem.Categories`), written as the multi-valued `Keywords` named property. This
+  adds the `PtypMultipleString` property type (`Property.MultipleUnicode`, `NamedProperty.MultipleText`).
+- **Follow-up flag** (`MessageItem.FollowUpFlag`, `FlagCompleteTimeUtc`). The flag shows in the message
+  list; the start and due dates that drive Outlook's To-Do bar are not written.
+- **Cc and Bcc display strings and the internet message id** (`MessageItem.DisplayCc`, `DisplayBcc`,
+  `InternetMessageId`).
+- **HTML bodies declare their code page** (UTF-8), so non-ASCII text is not left to the reader's guess.
+- **The `.eml` adapter** maps Bcc recipients, the `Importance`/`X-Priority`/`Priority`, `Sensitivity`
+  and `Keywords` headers and the message id, and keeps attached messages (as `.eml` attachments); the
+  original dropped all of these.
+- **`scanpst` finds nothing to repair.** The original's files got "Errors were found in this file" and
+  four kinds of flagged log lines; see [What `scanpst` says](#what-scanpst-says).
+- **Checked against real Outlook.** [tools/outlook-check](tools/outlook-check/README.md) opens a
+  generated file in Outlook and runs `scanpst` over it.
+- **Standard folders.** `StoreWriter.SetSpecialFolder`, `PstExportSession.SetSpecialFolder` and
+  `FolderItem.SpecialFolder` give a folder the role of the Inbox, Sent Items, Drafts, the default calendar
+  and so on, so a restored mailbox behaves like one whatever language its folder names are in. A path
+  named "Deleted Items" now lands in the built-in folder instead of next to it.
+- **Drafts and sent mail** (`MessageItem.IsDraft`, `IsFromMe`); the `.eml` adapter reads `X-Unsent: 1`.
+- **Conversations** (`MessageItem.ConversationTopic`, `ConversationIndex`, `InReplyTo`, `References` and
+  the `Conversation` helpers). The topic no longer includes "RE:" and "FW:" prefixes. The `.eml` adapter
+  reads `Thread-Topic` and `Thread-Index`, and falls back to `References` and `Message-ID`.
+- **Internet headers** (`MessageItem.TransportHeaders`), which the `.eml` adapter fills in.
+- **Time zones for appointments** (`PstTimeZone`, `AppointmentItem.TimeZone`). The original wrote no
+  zone, so Outlook laid a repeating appointment out in the zone of whoever opened the file and its
+  occurrences came out at the wrong hour.
+- **Recurrence**: "the second Tuesday" and "the last Friday" patterns (`Recurrence.WeekOfMonth`), the
+  first day of the week, deleted occurrences and moved or renamed occurrences
+  (`Recurrence.DeletedOccurrencesUtc`, `Recurrence.Exceptions`). A weekly series on several weekdays that
+  ends after a number of occurrences now ends on the right day; the original let it run for as many
+  weeks as it had occurrences.
+- **Meetings**: organizer, attendees, the owner's answer, cancelled state, and reminders
+  (`AppointmentItem.OrganizerName`, `Attendees`, `Response`, `ReminderMinutesBeforeStart`). Appointments
+  also take an HTML body, importance, sensitivity and categories.
+- **Contacts**: the fields listed under [What ends up in the PST](#what-ends-up-in-the-pst); the original
+  had one e-mail address, two phone numbers, company, title and notes.
+- **Tasks**: completion date, reminder, importance, sensitivity and categories.
+- **One bad item no longer fails the export.** An item that cannot be written, for instance because an
+  attachment cannot be read or is too large to describe, is left out and listed in
+  `PstExportResult.Failures`; what was written of it is undone, so the file stays valid. The original
+  failed every later call. `PstExportSession.StopOnItemError` brings the old behaviour back.
+- **Single files up to about 47 GB** instead of 3.4 GB, and a default roll-over at 44 GB instead of 3 GB.
+- **Large mailboxes use bounded memory for the folder listings**: beyond `StoreWriter.MaxRowsInMemory`
+  rows (20,000) they are kept in a temporary file until the file is completed. The listing of one folder
+  is still built in memory, so a single folder with a very large number of messages needs memory for it.
+- **Exact folder names.** `FolderPath.FromNames("Projects/2026")` names a folder with a slash in its
+  name; a plain path string still splits on `/` and `\`.
+- **A resumed export keeps its standard-folder roles**, which a resumable export saves next to its first
+  part (`name.pst.roles`) until it completes.
+- **Replying works as in the original mailbox**: sender and recipients carry the address type, entry id
+  and search key Outlook replies with, and `Reply-To` is kept (`MessageItem.ReplyTo`).
+- **Attached messages are Outlook items** (`AttachmentItem.EmbeddedMessage`) instead of `.eml` files.
+- **Signed and encrypted mail, TNEF parts and meeting requests** are recognised by the `.eml` adapter
+  instead of being flattened to ordinary mail.
+- **Inline pictures are hidden attachments.**
+- **Attendee answers, recurring tasks and distribution lists** (`AttendeeItem.Response`,
+  `TaskItem.Recurrence`, `DistributionListItem`).
+- **The vCard and iCalendar adapters read the fields the item classes have**: time zones (by `TZID`),
+  attendees and their answers, reminders, excluded dates and changed occurrences, "second Tuesday" rules;
+  name parts, three e-mail addresses, phone and address kinds, birthday, picture and categories. A time
+  zone is found by its name; the `VTIMEZONE` definition in a file is not read.
+- **`PstExportSession.TotalBytesWritten`**: the bytes written to all parts. `Position` is the current
+  part only and starts again at each roll-over.
+- **Large attachments from `.eml` files are streamed.** `EmlMapper.ToMessageItemFromFile` and
+  `session.AddEmlFile` read an attachment above a size threshold from the file when the message is
+  written, instead of decoding every attachment into memory first. An attached message is still held in
+  memory.
 
 ## Building it yourself
 

@@ -1,24 +1,61 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Text;
 
 namespace PstBuilder.Messaging
 {
     /// <summary>
     /// In plain words: turns "every Tuesday" into the exact bytes Outlook uses for a repeating appointment.
     /// Builds the binary value of PidLidAppointmentRecur (MS-OXOCAL 2.2.1.44): a RecurrencePattern
-    /// followed by the AppointmentRecurrencePattern fields. Supports daily/weekly/monthly/yearly series
-    /// with an interval and a Never/AfterCount/ByDate end. Per-instance exceptions are not emitted.
+    /// followed by the AppointmentRecurrencePattern fields. Supports daily, weekly, monthly and yearly
+    /// series (by day of the month or by "the second Tuesday"), an interval, a Never/AfterCount/ByDate
+    /// end, deleted occurrences and occurrences that were moved or renamed.
     /// </summary>
+    /// <remarks>
+    /// Everything in the value is in the local time of the appointment's time zone: the pattern says
+    /// "at nine o'clock", and the zone says what that is in UTC on a given day.
+    /// </remarks>
     public static class RecurrenceBuilder
     {
-        private static readonly DateTime Epoch1601 = new DateTime(1601, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        private static readonly DateTime Epoch1601 = new DateTime(1601, 1, 1, 0, 0, 0, DateTimeKind.Unspecified);
         private const uint NeverEndDate = 0x5AE980DF;
+        private const int MaxOccurrences = 5000;
 
-        /// <summary>Builds the PidLidAppointmentRecur blob for the given rule and appointment times (UTC).</summary>
-        public static byte[] Build(Recurrence r, DateTime startUtc, DateTime endUtc)
+        private const ushort OverrideSubject = 0x0001;
+        private const ushort OverrideLocation = 0x0010;
+
+        /// <summary>Builds the PidLidAppointmentRecur blob for a series whose times are laid out in UTC.</summary>
+        public static byte[] Build(Recurrence r, DateTime startUtc, DateTime endUtc) =>
+            Build(r, startUtc, endUtc, PstTimeZone.Utc);
+
+        /// <summary>
+        /// Builds the PidLidAppointmentRecur blob for the given rule, the times of the first occurrence
+        /// (UTC) and the time zone the series is laid out in.
+        /// </summary>
+        public static byte[] Build(Recurrence r, DateTime startUtc, DateTime endUtc, PstTimeZone zone) =>
+            Build(r, startUtc, endUtc, zone, patternOnly: false);
+
+        /// <summary>
+        /// Builds the value of PidLidTaskRecurrence for a repeating task: the recurrence pattern alone,
+        /// without the times of day and exceptions an appointment adds (MS-OXOTASK 2.2.2.2.15).
+        /// </summary>
+        /// <param name="r">The rule.</param>
+        /// <param name="firstUtc">The day of the first occurrence (UTC).</param>
+        public static byte[] BuildTaskPattern(Recurrence r, DateTime firstUtc) =>
+            Build(r, firstUtc, firstUtc, PstTimeZone.Utc, patternOnly: true);
+
+        private static byte[] Build(Recurrence r, DateTime startUtc, DateTime endUtc, PstTimeZone zone, bool patternOnly)
         {
             if (r == null) throw new ArgumentNullException(nameof(r));
+            if (zone == null) throw new ArgumentNullException(nameof(zone));
+
+            DateTime start = zone.ToLocal(startUtc);
+            int durationMinutes = (int)Math.Max(0, (endUtc - startUtc).TotalMinutes);
             int interval = Math.Max(1, r.Interval);
+            uint dayMask = (uint)(r.Days != RecurrenceDays.None ? r.Days : (RecurrenceDays)(1 << (int)start.DayOfWeek));
+            bool nth = r.WeekOfMonth > 0 && (r.Frequency == RecurrenceFrequency.Monthly || r.Frequency == RecurrenceFrequency.Yearly);
 
             ushort recurFrequency, patternType;
             uint period;
@@ -31,21 +68,26 @@ namespace PstBuilder.Messaging
                     break;
                 case RecurrenceFrequency.Weekly:
                     recurFrequency = 0x200B; patternType = 0x0001; period = (uint)interval;
-                    uint mask = (uint)(r.Days != RecurrenceDays.None ? r.Days : (RecurrenceDays)(1 << (int)startUtc.DayOfWeek));
-                    patternTypeSpecific = BitConverter.GetBytes(mask);
+                    patternTypeSpecific = BitConverter.GetBytes(dayMask);
                     break;
-                case RecurrenceFrequency.Monthly:
-                    recurFrequency = 0x200C; patternType = 0x0002; period = (uint)interval;
-                    patternTypeSpecific = BitConverter.GetBytes((uint)startUtc.Day);
-                    break;
-                default: // Yearly
-                    recurFrequency = 0x200D; patternType = 0x0002; period = 12;
-                    patternTypeSpecific = BitConverter.GetBytes((uint)startUtc.Day);
+                default: // Monthly, and Yearly as "every twelfth month"
+                    recurFrequency = r.Frequency == RecurrenceFrequency.Monthly ? (ushort)0x200C : (ushort)0x200D;
+                    period = (uint)(r.Frequency == RecurrenceFrequency.Monthly ? interval : interval * 12);
+                    if (nth)
+                    {
+                        patternType = 0x0003;
+                        patternTypeSpecific = BitConverter.GetBytes(dayMask).Concat(BitConverter.GetBytes((uint)Math.Min(r.WeekOfMonth, 5))).ToArray();
+                    }
+                    else
+                    {
+                        patternType = 0x0002;
+                        patternTypeSpecific = BitConverter.GetBytes((uint)start.Day);
+                    }
                     break;
             }
 
-            uint startDate = Minutes1601(startUtc.Date);
-            uint firstDateTime = FirstDateTime(r.Frequency, startUtc, period, startDate);
+            uint startDate = Minutes1601(start.Date);
+            uint firstDateTime = FirstDateTime(r, start, period, startDate);
 
             uint endType;
             uint occurrenceCount;
@@ -55,12 +97,14 @@ namespace PstBuilder.Messaging
                 case RecurrenceEnd.AfterCount:
                     endType = 0x00002022;
                     occurrenceCount = (uint)Math.Max(1, r.Count);
-                    endDate = Minutes1601(LastOccurrence(r, startUtc, (int)occurrenceCount).Date);
+                    endDate = Minutes1601(Occurrences(r, start, dayMask, nth).Take((int)occurrenceCount).Last());
                     break;
                 case RecurrenceEnd.ByDate:
                     endType = 0x00002021;
-                    endDate = Minutes1601(r.UntilUtc.Date);
-                    occurrenceCount = (uint)Math.Max(1, EstimateCount(r, startUtc, r.UntilUtc));
+                    DateTime until = zone.ToLocal(r.UntilUtc).Date;
+                    var within = Occurrences(r, start, dayMask, nth).TakeWhile(d => d <= until).ToList();
+                    occurrenceCount = (uint)Math.Max(1, within.Count);
+                    endDate = Minutes1601(within.Count > 0 ? within[within.Count - 1] : start.Date);
                     break;
                 default:
                     endType = 0x00002023;
@@ -68,6 +112,13 @@ namespace PstBuilder.Messaging
                     endDate = NeverEndDate;
                     break;
             }
+
+            // A moved occurrence is listed both as deleted (on its original day) and as modified (on its new day).
+            var exceptions = r.Exceptions.OrderBy(e => e.OriginalStartUtc).ToList();
+            var deletedDates = r.DeletedOccurrencesUtc.Select(d => zone.ToLocal(d).Date)
+                .Concat(exceptions.Select(e => zone.ToLocal(e.OriginalStartUtc).Date))
+                .Distinct().OrderBy(d => d).ToList();
+            var modifiedDates = exceptions.Select(e => zone.ToLocal(e.StartUtc).Date).OrderBy(d => d).ToList();
 
             using var ms = new MemoryStream();
             using var w = new BinaryWriter(ms); // BinaryWriter is little-endian
@@ -83,67 +134,180 @@ namespace PstBuilder.Messaging
             w.Write(patternTypeSpecific);
             w.Write(endType);
             w.Write(occurrenceCount);
-            w.Write((uint)0);        // FirstDOW = Sunday
-            w.Write((uint)0);        // DeletedInstanceCount
-            w.Write((uint)0);        // ModifiedInstanceCount
+            w.Write((uint)r.FirstDayOfWeek);
+            w.Write((uint)deletedDates.Count);
+            foreach (var d in deletedDates) w.Write(Minutes1601(d));
+            w.Write((uint)modifiedDates.Count);
+            foreach (var d in modifiedDates) w.Write(Minutes1601(d));
             w.Write(startDate);
             w.Write(endDate);
+            if (patternOnly)
+            {
+                w.Flush();
+                return ms.ToArray();
+            }
             // AppointmentRecurrencePattern
             w.Write((uint)0x00003006); // ReaderVersion2
             w.Write((uint)0x00003008); // WriterVersion2 (< 0x3009 => no ChangeHighlight blocks)
-            w.Write((uint)startUtc.TimeOfDay.TotalMinutes); // StartTimeOffset
-            w.Write((uint)endUtc.TimeOfDay.TotalMinutes);   // EndTimeOffset
-            w.Write((ushort)0);      // ExceptionCount
+            w.Write((uint)start.TimeOfDay.TotalMinutes);                       // StartTimeOffset
+            w.Write((uint)(start.TimeOfDay.TotalMinutes + durationMinutes));  // EndTimeOffset
+            w.Write((ushort)exceptions.Count);
+            foreach (var e in exceptions) WriteExceptionInfo(w, e, zone);
             w.Write((uint)0);        // ReservedBlock1Size
+            foreach (var e in exceptions) WriteExtendedException(w, e, zone);
             w.Write((uint)0);        // ReservedBlock2Size
             w.Flush();
             return ms.ToArray();
         }
 
-        private static uint Minutes1601(DateTime date) =>
-            (uint)(DateTime.SpecifyKind(date, DateTimeKind.Utc) - Epoch1601).TotalMinutes;
-
-        private static uint FirstDateTime(RecurrenceFrequency freq, DateTime startUtc, uint period, uint startDate)
+        /// <summary>
+        /// Lists when the occurrences of a series start (UTC), from the first one on, ignoring its deleted
+        /// and moved occurrences. Useful for finding the occurrence an exception belongs to.
+        /// </summary>
+        /// <param name="r">The rule.</param>
+        /// <param name="startUtc">The start of the first occurrence (UTC).</param>
+        /// <param name="zone">The time zone the series is laid out in.</param>
+        /// <param name="maxCount">The most occurrences to return; a series without an end has no last one.</param>
+        public static IReadOnlyList<DateTime> GetOccurrenceStartsUtc(Recurrence r, DateTime startUtc, PstTimeZone zone, int maxCount)
         {
-            switch (freq)
+            if (r == null) throw new ArgumentNullException(nameof(r));
+            if (zone == null) throw new ArgumentNullException(nameof(zone));
+
+            DateTime start = zone.ToLocal(startUtc);
+            uint dayMask = (uint)(r.Days != RecurrenceDays.None ? r.Days : (RecurrenceDays)(1 << (int)start.DayOfWeek));
+            bool nth = r.WeekOfMonth > 0 && (r.Frequency == RecurrenceFrequency.Monthly || r.Frequency == RecurrenceFrequency.Yearly);
+
+            IEnumerable<DateTime> dates = Occurrences(r, start, dayMask, nth);
+            if (r.End == RecurrenceEnd.AfterCount) dates = dates.Take(Math.Max(1, r.Count));
+            if (r.End == RecurrenceEnd.ByDate)
+            {
+                DateTime until = zone.ToLocal(r.UntilUtc).Date;
+                dates = dates.TakeWhile(d => d <= until);
+            }
+            return dates.Take(Math.Max(0, maxCount)).Select(d => zone.ToUtc(d + start.TimeOfDay)).ToList();
+        }
+
+        // ExceptionInfo: the new times, the original start and what else differs, with the strings in
+        // the 8-bit form old readers use.
+        private static void WriteExceptionInfo(BinaryWriter w, RecurrenceException e, PstTimeZone zone)
+        {
+            w.Write(Minutes1601(zone.ToLocal(e.StartUtc)));
+            w.Write(Minutes1601(zone.ToLocal(e.EndUtc)));
+            w.Write(Minutes1601(zone.ToLocal(e.OriginalStartUtc)));
+            w.Write(OverrideFlags(e));
+            if (e.Subject != null) WriteNarrow(w, e.Subject);
+            if (e.Location != null) WriteNarrow(w, e.Location);
+        }
+
+        // ExtendedException: the same strings in Unicode, which is what Outlook shows.
+        private static void WriteExtendedException(BinaryWriter w, RecurrenceException e, PstTimeZone zone)
+        {
+            w.Write((uint)0); // ReservedBlockEE1Size
+            if (e.Subject == null && e.Location == null) return;
+
+            w.Write(Minutes1601(zone.ToLocal(e.StartUtc)));
+            w.Write(Minutes1601(zone.ToLocal(e.EndUtc)));
+            w.Write(Minutes1601(zone.ToLocal(e.OriginalStartUtc)));
+            if (e.Subject != null) WriteWide(w, e.Subject);
+            if (e.Location != null) WriteWide(w, e.Location);
+            w.Write((uint)0); // ReservedBlockEE2Size
+        }
+
+        private static ushort OverrideFlags(RecurrenceException e) =>
+            (ushort)((e.Subject != null ? OverrideSubject : 0) | (e.Location != null ? OverrideLocation : 0));
+
+        private static void WriteNarrow(BinaryWriter w, string text)
+        {
+            byte[] bytes = Encoding.ASCII.GetBytes(text); // anything outside ASCII becomes '?'; the Unicode copy is exact
+            w.Write((ushort)(bytes.Length + 1));
+            w.Write((ushort)bytes.Length);
+            w.Write(bytes);
+        }
+
+        private static void WriteWide(BinaryWriter w, string text)
+        {
+            w.Write((ushort)text.Length);
+            w.Write(Encoding.Unicode.GetBytes(text));
+        }
+
+        private static uint Minutes1601(DateTime local) =>
+            (uint)(DateTime.SpecifyKind(local, DateTimeKind.Unspecified) - Epoch1601).TotalMinutes;
+
+        private static uint FirstDateTime(Recurrence r, DateTime start, uint period, uint startDate)
+        {
+            switch (r.Frequency)
             {
                 case RecurrenceFrequency.Daily:
                     return startDate % period;
                 case RecurrenceFrequency.Weekly:
-                    int back = ((int)startUtc.DayOfWeek - 0 + 7) % 7; // weeks begin Sunday (FirstDOW = 0)
-                    uint weekStart = Minutes1601(startUtc.Date.AddDays(-back));
-                    return weekStart % (period * 10080);
+                    return Minutes1601(WeekStart(start.Date, r.FirstDayOfWeek)) % (period * 10080);
                 default: // Monthly / Yearly
-                    int monthsSince1601 = (startUtc.Year - 1601) * 12 + (startUtc.Month - 1);
-                    DateTime fdt = Epoch1601.AddMonths((int)(monthsSince1601 % period));
-                    return Minutes1601(fdt);
+                    int monthsSince1601 = (start.Year - 1601) * 12 + (start.Month - 1);
+                    return Minutes1601(Epoch1601.AddMonths((int)(monthsSince1601 % period)));
             }
         }
 
-        private static DateTime LastOccurrence(Recurrence r, DateTime startUtc, int count)
+        private static DateTime WeekStart(DateTime date, DayOfWeek firstDayOfWeek) =>
+            date.AddDays(-(((int)date.DayOfWeek - (int)firstDayOfWeek + 7) % 7));
+
+        // The dates (local, at midnight) the pattern produces, from the first occurrence on.
+        private static IEnumerable<DateTime> Occurrences(Recurrence r, DateTime start, uint dayMask, bool nth)
         {
-            int n = count - 1;
             int interval = Math.Max(1, r.Interval);
+            DateTime first = start.Date;
+            int produced = 0;
+
             switch (r.Frequency)
             {
-                case RecurrenceFrequency.Daily: return startUtc.AddDays((long)n * interval);
-                case RecurrenceFrequency.Weekly: return startUtc.AddDays((long)n * interval * 7);
-                case RecurrenceFrequency.Monthly: return startUtc.AddMonths(n * interval);
-                default: return startUtc.AddMonths(n * 12);
+                case RecurrenceFrequency.Daily:
+                    for (int i = 0; i < MaxOccurrences; i++) yield return first.AddDays((long)i * interval);
+                    yield break;
+
+                case RecurrenceFrequency.Weekly:
+                    DateTime week = WeekStart(first, r.FirstDayOfWeek);
+                    while (produced < MaxOccurrences)
+                    {
+                        for (int d = 0; d < 7; d++)
+                        {
+                            DateTime day = week.AddDays(d);
+                            if (day < first || (dayMask & (1u << (int)day.DayOfWeek)) == 0) continue;
+                            produced++;
+                            yield return day;
+                        }
+                        week = week.AddDays(7 * interval);
+                    }
+                    yield break;
+
+                default:
+                    int step = r.Frequency == RecurrenceFrequency.Monthly ? interval : interval * 12;
+                    var month = new DateTime(first.Year, first.Month, 1);
+                    while (produced < MaxOccurrences)
+                    {
+                        DateTime day = nth
+                            ? NthWeekday(month, dayMask, Math.Min(r.WeekOfMonth, 5))
+                            : month.AddDays(Math.Min(start.Day, DateTime.DaysInMonth(month.Year, month.Month)) - 1);
+                        if (day >= first)
+                        {
+                            produced++;
+                            yield return day;
+                        }
+                        month = month.AddMonths(step);
+                    }
+                    yield break;
             }
         }
 
-        private static int EstimateCount(Recurrence r, DateTime startUtc, DateTime untilUtc)
+        // The n-th day of the month that is one of the weekdays in the mask; 5 means the last one.
+        private static DateTime NthWeekday(DateTime month, uint dayMask, int n)
         {
-            int interval = Math.Max(1, r.Interval);
-            switch (r.Frequency)
+            var matches = new List<DateTime>();
+            for (int d = 0; d < DateTime.DaysInMonth(month.Year, month.Month); d++)
             {
-                case RecurrenceFrequency.Daily: return (int)((untilUtc.Date - startUtc.Date).TotalDays / interval) + 1;
-                case RecurrenceFrequency.Weekly: return (int)((untilUtc.Date - startUtc.Date).TotalDays / (interval * 7)) + 1;
-                case RecurrenceFrequency.Monthly:
-                    return ((untilUtc.Year - startUtc.Year) * 12 + (untilUtc.Month - startUtc.Month)) / interval + 1;
-                default: return (untilUtc.Year - startUtc.Year) + 1;
+                DateTime day = month.AddDays(d);
+                if ((dayMask & (1u << (int)day.DayOfWeek)) != 0) matches.Add(day);
             }
+            if (matches.Count == 0) return month;
+            return n >= 5 || n > matches.Count ? matches[matches.Count - 1] : matches[n - 1];
         }
     }
 }

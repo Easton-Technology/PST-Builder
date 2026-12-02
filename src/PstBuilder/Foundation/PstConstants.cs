@@ -121,21 +121,21 @@ namespace PstBuilder.Foundation
         public const long FirstFPMapOffset = 0x7C004800;
 
         /// <summary>
-        /// AMap regions between FPMap pages. Only one FPMap appeared across a 3 GB (~12,940-region) file, so
-        /// the interval is large; this value keeps the second FPMap beyond <see cref="MaxAMapRegions"/> (its
-        /// exact value matters only past ~10 GB, which requires a further oracle round to confirm).
+        /// AMap regions between FPMap pages: one FPMap page covers 496 × 8 PMap pages, each covering eight
+        /// AMap regions. Confirmed by Outlook and scanpst on a 20 GB file, which has FPMap pages in regions
+        /// 8192, 39936 and 71680 (at about 2, 10 and 18 GB).
         /// </summary>
         public const int AMapsPerFPMap = 31744;
 
         /// <summary>
-        /// Maximum AMap regions per single file (~3.4 GB). AMap/PMap/FMap and the first FPMap page are all
-        /// emitted, so single files &gt;2 GB are supported. Beyond this, split (PstExportSession.CreateSplit)
-        /// or confirm the FPMap interval with another oracle round.
+        /// Maximum AMap regions per single file (about 47 GB), just under the 50 GB at which Outlook stops
+        /// accepting a data file. A 20 GB file was opened in Outlook and scanned; larger files follow the
+        /// same map cadence but have not been opened in Outlook.
         /// </summary>
-        public const int MaxAMapRegions = 14000;
+        public const int MaxAMapRegions = 188000;
 
         /// <summary>The hard byte ceiling for a single file: <see cref="MaxAMapRegions"/> × <see cref="AMapSpan"/>
-        /// (≈ 3.4 GB). Streaming sessions roll into a new numbered part well before this; it is only a
+        /// (≈ 47 GB). Streaming sessions roll into a new numbered part well before this; it is only a
         /// backstop for outputs that can't roll (a caller-owned stream, or a single item larger than a part).</summary>
         public const long MaxSingleFileBytes = (long)MaxAMapRegions * AMapSpan; // ~3,555,328,000
     }

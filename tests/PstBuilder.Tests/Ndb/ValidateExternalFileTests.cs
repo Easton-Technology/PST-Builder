@@ -26,6 +26,30 @@ namespace PstBuilder.Tests.Ndb
         }
 
         [Fact]
+        public void MeasureNodeFromEnvVar()
+        {
+            string? path = Environment.GetEnvironmentVariable("PST_MEASURE_FILE");
+            string? node = Environment.GetEnvironmentVariable("PST_MEASURE_NODE");
+            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(node)) return;
+            var (data, structure) = new LtpValidator(File.ReadAllBytes(path)).StorageSize(Convert.ToUInt32(node, 16));
+            File.WriteAllText(path + ".size.txt", $"data={data} structure={structure}");
+        }
+
+        [Fact]
+        public void RawNodesFromEnvVar()
+        {
+            string? path = Environment.GetEnvironmentVariable("PST_RAW_FILE");
+            string? nodes = Environment.GetEnvironmentVariable("PST_RAW_NODES");
+            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(nodes)) return;
+            var validator = new LtpValidator(File.ReadAllBytes(path));
+            var lines = new System.Collections.Generic.List<string>();
+            foreach (var node in nodes.Split(','))
+                foreach (var block in validator.RawBlocks(Convert.ToUInt32(node, 16)))
+                    lines.Add($"{node} [{block.Length}] {BitConverter.ToString(block).Replace("-", "")}");
+            File.WriteAllLines(path + ".raw.txt", lines);
+        }
+
+        [Fact]
         public void DumpFileFromEnvVar()
         {
             string? path = Environment.GetEnvironmentVariable("PST_DUMP_FILE");

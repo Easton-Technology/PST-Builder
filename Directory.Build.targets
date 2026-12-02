@@ -6,15 +6,36 @@
     package metadata; tests and samples opt out.
   -->
 
+  <!--
+    Fork: one package for the three libraries. The libraries are not packed on their own; their
+    assemblies go into the package made by src/PstBuilder.All (see build/SinglePackage.targets). They
+    still get XML docs, which that package ships. None of this needs a change to the project files.
+  -->
+  <PropertyGroup Condition="'$(IsPackable)' != 'false' and '$(MSBuildProjectName)' != 'PstBuilder.All'">
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- Named outright: this file is read after the SDK has derived the file name from the switch
+         above, so the switch alone produces nothing here. -->
+    <DocumentationFile>$(MSBuildProjectDirectory)/$(OutputPath)$(AssemblyName).xml</DocumentationFile>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <!-- Fork: `dotnet publish` at the repository root only makes the package. Tests and samples are not
+       deliverables, and a multi-targeted library cannot be published without naming a framework. -->
+  <PropertyGroup Condition="'$(IsPackable)' == 'false' or '$(TargetFramework)' == ''">
+    <IsPublishable>false</IsPublishable>
+  </PropertyGroup>
+
   <PropertyGroup Condition="'$(IsPackable)' != 'false'">
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <PackageProjectUrl>https://github.com/ml-ls/PST-Builder</PackageProjectUrl>
-    <RepositoryUrl>https://github.com/ml-ls/PST-Builder</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/duplicati/PST-Builder</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/duplicati/PST-Builder</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageTags>pst;outlook;mapi;ms-pst;email;mailbox;export;backup</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <!-- Ship XML docs so consumers get IntelliSense on the public surface. -->
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- One predictable place for the package, whichever folder pack/publish is run from. -->
+    <PackageOutputPath>$(MSBuildThisFileDirectory)artifacts</PackageOutputPath>
   </PropertyGroup>
 
   <!-- Symbols only for projects that actually produce an assembly (metapackages set
@@ -28,5 +49,7 @@
   <ItemGroup Condition="'$(IsPackable)' != 'false' and Exists('$(MSBuildThisFileDirectory)README.md')">
     <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
   </ItemGroup>
+
+  <Import Project="$(MSBuildThisFileDirectory)build/SinglePackage.targets" Condition="'$(MSBuildProjectName)' == 'PstBuilder.All'" />
 
 </Project>

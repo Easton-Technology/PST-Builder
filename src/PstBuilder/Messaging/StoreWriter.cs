@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using PstBuilder.Foundation;
 using PstBuilder.Ltp;
@@ -18,6 +19,8 @@ namespace PstBuilder.Messaging
         internal int UnreadCount;
         internal readonly List<FolderState> Children = new List<FolderState>();
         internal readonly List<ContentsRow> Rows = new List<ContentsRow>();
+        // The runs of rows that were moved to the row spool, oldest first; they come before Rows.
+        internal readonly List<(long Offset, int Count)> SpooledRows = new List<(long, int)>();
     }
 
     internal struct ContentsRow
@@ -27,7 +30,12 @@ namespace PstBuilder.Messaging
         public string Subject;
         public string Sender;
         public string DisplayTo;
+        public string DisplayCc;
+        public string ConversationTopic;
+        public byte[]? ConversationIndex;
         public int Flags;
+        public int Importance;
+        public int Sensitivity;
         public long DeliveryFileTime;
         public long SubmitFileTime;
         public long LastModFileTime;
@@ -44,14 +52,37 @@ namespace PstBuilder.Messaging
     /// message bodies are written to disk as they arrive and only lightweight per-folder/per-node metadata
     /// is retained in memory.
     /// </summary>
-    public sealed class StoreWriter
+    public sealed class StoreWriter : IDisposable
     {
+        /// <summary>
+        /// The largest value a single attachment, or a whole message, may have: MAPI states sizes as
+        /// signed 32-bit numbers, so nothing larger can be described in the file.
+        /// </summary>
+        public const long MaxItemBytes = int.MaxValue - (1 << 20);
+
+        private RowSpool? _rowSpool;
+        private int _rowsInMemory;
+
+        /// <summary>
+        /// How many rows of the folder listings are kept in memory before they are moved to a temporary
+        /// file. Each message adds a row holding its subject, sender and recipient names; the rows are
+        /// only needed when the file is completed.
+        /// </summary>
+        public int MaxRowsInMemory { get; set; } = 20000;
+
+        /// <summary>
+        /// True when undoing a failed item itself failed, so the output may hold part of that item. The
+        /// file can then not be completed into a valid store.
+        /// </summary>
+        public bool IsDamaged { get; private set; }
+
         private static readonly Bid NoBid = new Bid(0);
         private static readonly Nid NoNid = new Nid(0);
         private static readonly Nid RecipientTableNid = new Nid(0x692);  // NID_RECIPIENT_TABLE
         private static readonly Nid AttachmentTableNid = new Nid(0x671); // NID_ATTACHMENT_TABLE
         private const int NativeBodyPlain = 1;
         private const int NativeBodyHtml = 3;
+        private const string DeletedItemsName = "Deleted Items";
 
         private readonly FolderItem _ipmSubtree = new FolderItem { Name = "Top of Personal Folders" };
 
@@ -61,6 +92,7 @@ namespace PstBuilder.Messaging
         private FolderState _topState = null!, _deletedState = null!, _finderState = null!, _searchRoot = null!;
         private readonly List<FolderState> _allFolders = new List<FolderState>();
         private readonly Dictionary<string, FolderState> _folderByPath = new Dictionary<string, FolderState>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<SpecialFolder, FolderState> _specialFolders = new Dictionary<SpecialFolder, FolderState>();
         private uint _nextFolderIdx;
         private uint _nextMessageIdx;
         private uint _nextRecipientRowId;
@@ -86,7 +118,11 @@ namespace PstBuilder.Messaging
         {
             foreach (var msg in graphFolder.Messages) AddMessage(state, msg);
             foreach (var sub in graphFolder.Subfolders)
-                MapGraph(sub, NewChild(state, sub.Name, sub.ContainerClass));
+            {
+                var child = NewChild(state, sub.Name, sub.ContainerClass);
+                if (sub.SpecialFolder.HasValue) SetSpecialFolder(child, sub.SpecialFolder.Value);
+                MapGraph(sub, child);
+            }
         }
 
         // ----- Streaming API -----
@@ -105,7 +141,9 @@ namespace PstBuilder.Messaging
 
             var root = NewFolder("Root", Nid.RootFolder, Nid.RootFolder, null);
             _topState = NewChild(root, "Top of Personal Folders", null);
-            _deletedState = NewChild(_topState, "Deleted Items", null);
+            _deletedState = NewChild(_topState, DeletedItemsName, null);
+            // A mailbox's own "Deleted Items" lands in the built-in folder instead of next to it.
+            _folderByPath[DeletedItemsName] = _deletedState;
             _finderState = NewChild(root, "Finder", null);
 
             // Search root (NID_SEARCH_FOLDER 0x2223): a search folder that is a child of the root folder,
@@ -118,12 +156,12 @@ namespace PstBuilder.Messaging
         /// <summary>Resolves (creating as needed) a folder by '/'- or '\'-separated path under the IPM subtree.</summary>
         public FolderState GetOrCreateFolder(string path, string? containerClass = null)
         {
-            var segments = (path ?? string.Empty).Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            var segments = FolderPath.Split(path ?? string.Empty);
             var current = _topState;
             var key = string.Empty;
             foreach (var segment in segments)
             {
-                key = key.Length == 0 ? segment : key + "/" + segment;
+                key = FolderPath.Key(key, segment);
                 if (!_folderByPath.TryGetValue(key, out var next))
                 {
                     next = NewChild(current, segment, null);
@@ -136,12 +174,106 @@ namespace PstBuilder.Messaging
             return current;
         }
 
+        /// <summary>
+        /// Gives <paramref name="folder"/> the role of one of Outlook's standard folders, so Outlook shows
+        /// and uses it as such (the Inbox, Sent Items, the default calendar and so on). A role has one
+        /// folder: naming another replaces the earlier one. A folder without a container class gets the
+        /// one that goes with the role.
+        /// </summary>
+        public void SetSpecialFolder(FolderState folder, SpecialFolder kind)
+        {
+            if (folder == null) throw new ArgumentNullException(nameof(folder));
+            _specialFolders[kind] = folder;
+            if (string.IsNullOrEmpty(folder.ContainerClass))
+                folder.ContainerClass = DefaultContainerClass(kind);
+        }
+
+        private static string DefaultContainerClass(SpecialFolder kind)
+        {
+            switch (kind)
+            {
+                case SpecialFolder.Calendar: return "IPF.Appointment";
+                case SpecialFolder.Contacts: return "IPF.Contact";
+                case SpecialFolder.Tasks: return "IPF.Task";
+                case SpecialFolder.Notes: return "IPF.StickyNote";
+                case SpecialFolder.Journal: return "IPF.Journal";
+                default: return "IPF.Note";
+            }
+        }
+
+        // A folder named as the deleted items folder takes the place of the built-in one, which is
+        // dropped unless something was put in it.
+        private void ResolveDeletedItems()
+        {
+            if (!_specialFolders.TryGetValue(SpecialFolder.DeletedItems, out var named) || named == _deletedState) return;
+            if (_deletedState.MessageCount == 0 && _deletedState.Children.Count == 0)
+            {
+                _allFolders.Remove(_deletedState);
+                _topState.Children.Remove(_deletedState);
+                foreach (var key in _folderByPath.Where(kv => kv.Value == _deletedState).Select(kv => kv.Key).ToList())
+                    _folderByPath.Remove(key);
+            }
+            _deletedState = named;
+        }
+
         /// <summary>Streams a message into <paramref name="folder"/>, releasing its body/attachment bytes after write.</summary>
+        /// <remarks>
+        /// If writing the message fails, for instance because an attachment cannot be read, everything
+        /// written for it is undone before the exception is passed on: the store is as it was, and the
+        /// next message can be added. Only when the undoing fails is the store left damaged
+        /// (<see cref="IsDamaged"/>).
+        /// </remarks>
         public void AddMessage(FolderState folder, MessageItem m)
         {
+            if (folder == null) throw new ArgumentNullException(nameof(folder));
+            if (m == null) throw new ArgumentNullException(nameof(m));
+            if (IsDamaged) throw new InvalidOperationException("The store is damaged by an earlier failure and cannot take more items.");
+            ValidateSize(m);
+
+            var mark = _ndb.CreateMark();
+            uint recipientRowId = _nextRecipientRowId;
+            try
+            {
+                AddMessageCore(folder, m);
+            }
+            catch
+            {
+                try
+                {
+                    _ndb.RollbackTo(mark);
+                    _nextRecipientRowId = recipientRowId;
+                }
+                catch
+                {
+                    IsDamaged = true;
+                }
+                throw;
+            }
+        }
+
+        // Sizes are 32-bit in the format, so an item that cannot be described is refused before any of
+        // it is written.
+        private static void ValidateSize(MessageItem m)
+        {
+            long total = 0;
+            foreach (var attachment in m.Attachments)
+            {
+                long length = attachment.OpenContent != null ? attachment.ContentLength : attachment.Content.Length;
+                if (length > MaxItemBytes)
+                    throw new NotSupportedException($"The attachment '{attachment.FileName}' is {length:N0} bytes; the largest an Outlook data file can hold is {MaxItemBytes:N0} bytes.");
+                total += length;
+            }
+            if (total > MaxItemBytes)
+                throw new NotSupportedException($"The attachments of '{m.Subject}' are {total:N0} bytes in all; the largest message an Outlook data file can hold is {MaxItemBytes:N0} bytes.");
+        }
+
+        private void AddMessageCore(FolderState folder, MessageItem m)
+        {
             m.Nid = new Nid(NidType.NormalMessage, _nextMessageIdx++);
-            int flags = m.Attachments.Count > 0 ? m.Flags | PropertyTags.MsgFlagHasAttach : m.Flags;
-            int messageSize = StreamMessage(folder, m, flags);
+            int flags = EffectiveFlags(m);
+            string topic = m.ConversationTopic ?? Conversation.StripSubjectPrefixes(m.Subject);
+            var (pcBid, subBid, messageSize) = StageMessage(m, flags, topic);
+            _ndb.AddNode(m.Nid, pcBid, subBid, folder.Nid);
 
             folder.MessageCount++;
             if ((m.Flags & PropertyTags.MsgFlagRead) == 0) folder.UnreadCount++;
@@ -152,18 +284,68 @@ namespace PstBuilder.Messaging
                 Subject = m.Subject,
                 Sender = m.SenderName,
                 DisplayTo = m.DisplayTo,
+                DisplayCc = m.DisplayCc,
+                ConversationTopic = topic,
+                ConversationIndex = m.ConversationIndex,
                 Flags = flags,
+                Importance = m.Importance,
+                Sensitivity = m.Sensitivity,
                 DeliveryFileTime = m.DeliveryTimeUtc.ToFileTimeUtc(),
                 SubmitFileTime = m.SubmitTimeUtc.ToFileTimeUtc(),
                 LastModFileTime = m.LastModificationTimeUtc.ToFileTimeUtc(),
                 Size = messageSize, // must equal the message's PidTagMessageSize (scanpst compares them)
             });
+            if (++_rowsInMemory >= Math.Max(1, MaxRowsInMemory)) SpoolRows();
+        }
+
+        private static int EffectiveFlags(MessageItem m)
+        {
+            int flags = m.Flags;
+            // Every attachment counts, also a picture the body shows: scanpst derives the flag from the
+            // attachment table. What keeps such a picture out of the attachment list is its hidden flag.
+            if (m.Attachments.Count > 0) flags |= PropertyTags.MsgFlagHasAttach;
+            if (m.IsDraft) flags |= PropertyTags.MsgFlagUnsent;
+            if (m.IsFromMe) flags |= PropertyTags.MsgFlagFromMe;
+            return flags;
+        }
+
+        // Moves the rows held in memory to the temporary file, folder by folder.
+        private void SpoolRows()
+        {
+            _rowSpool ??= new RowSpool();
+            foreach (var folder in _allFolders)
+            {
+                if (folder.Rows.Count == 0) continue;
+                folder.SpooledRows.Add((_rowSpool.Append(folder.Rows), folder.Rows.Count));
+                folder.Rows.Clear();
+            }
+            _rowsInMemory = 0;
+        }
+
+        // The rows of a folder, in the order the messages were added.
+        private IEnumerable<ContentsRow> RowsOf(FolderState folder)
+        {
+            foreach (var (offset, count) in folder.SpooledRows)
+                foreach (var row in _rowSpool!.Read(offset, count))
+                    yield return row;
+            foreach (var row in folder.Rows)
+                yield return row;
+        }
+
+        /// <summary>Releases the temporary file holding the folder listings, if one was needed.</summary>
+        public void Dispose()
+        {
+            _rowSpool?.Dispose();
+            _rowSpool = null;
         }
 
         /// <summary>Builds the folder objects, store, and named-property map, then finalizes the file.</summary>
         public PstHeader Complete()
         {
+            if (IsDamaged) throw new InvalidOperationException("The store is damaged by an earlier failure and cannot be completed.");
+            ResolveDeletedItems();
             foreach (var folder in _allFolders) BuildFolderObject(folder);
+            Dispose(); // the folder listings are written; the temporary file is no longer needed
             BuildStorePc();
             BuildStoreSkeleton();
             BuildNameToIdMap();
@@ -197,6 +379,17 @@ namespace PstBuilder.Messaging
                 .Add(Property.Int32(PropertyTags.PstHiddenUnread, 0));
             if (!string.IsNullOrEmpty(f.ContainerClass))
                 pc.Add(Property.Unicode(PropertyTags.ContainerClass, f.ContainerClass!));
+            // Outlook looks up the default folders that are not mail folders on the root folder and on
+            // the Inbox (MS-OXOSFLD 2.2.3).
+            if (f.Nid.Value == Nid.RootFolder.Value || (_specialFolders.TryGetValue(SpecialFolder.Inbox, out var inbox) && inbox == f))
+            {
+                AddSpecialFolderId(pc, PropertyTags.IpmAppointmentEntryId, SpecialFolder.Calendar);
+                AddSpecialFolderId(pc, PropertyTags.IpmContactEntryId, SpecialFolder.Contacts);
+                AddSpecialFolderId(pc, PropertyTags.IpmJournalEntryId, SpecialFolder.Journal);
+                AddSpecialFolderId(pc, PropertyTags.IpmNoteEntryId, SpecialFolder.Notes);
+                AddSpecialFolderId(pc, PropertyTags.IpmTaskEntryId, SpecialFolder.Tasks);
+                AddSpecialFolderId(pc, PropertyTags.IpmDraftsEntryId, SpecialFolder.Drafts);
+            }
             var (pcBid, pcSub) = Stage(pc.Build());
             _ndb.AddNode(f.Nid, pcBid, pcSub, f.ParentNid);
 
@@ -233,8 +426,9 @@ namespace PstBuilder.Messaging
                 .AddColumn(PropertyTags.MessageSize, PropertyType.Integer32)
                 .AddColumn(PropertyTags.DisplayTo, PropertyType.String);
             AddContentsTemplateColumns(contents);
-            foreach (var row in f.Rows)
-                contents.AddRow(row.RowId, new Dictionary<uint, byte[]>
+            foreach (var row in RowsOf(f))
+            {
+                var cells = new Dictionary<uint, byte[]>
                 {
                     [Col(PropertyTags.MessageClass, PropertyType.String)] = Utf16(row.MessageClass),
                     [Col(PropertyTags.Subject, PropertyType.String)] = Utf16(row.Subject),
@@ -242,14 +436,21 @@ namespace PstBuilder.Messaging
                     [Col(PropertyTags.MessageFlags, PropertyType.Integer32)] = BitConverter.GetBytes(row.Flags),
                     [Col(PropertyTags.MessageDeliveryTime, PropertyType.Time)] = BitConverter.GetBytes(row.DeliveryFileTime),
                     [Col(PropertyTags.MessageSize, PropertyType.Integer32)] = BitConverter.GetBytes(row.Size),
-                    [Col(PropertyTags.DisplayTo, PropertyType.String)] = Utf16(row.DisplayTo),
-                    [Col(PropertyTags.Importance, PropertyType.Integer32)] = BitConverter.GetBytes(1),
-                    [Col(PropertyTags.Sensitivity, PropertyType.Integer32)] = BitConverter.GetBytes(0),
+                    [Col(PropertyTags.Importance, PropertyType.Integer32)] = BitConverter.GetBytes(row.Importance),
+                    [Col(PropertyTags.Sensitivity, PropertyType.Integer32)] = BitConverter.GetBytes(row.Sensitivity),
                     [Col(PropertyTags.MessageStatus, PropertyType.Integer32)] = BitConverter.GetBytes(0),
                     [Col(PropertyTags.ClientSubmitTime, PropertyType.Time)] = BitConverter.GetBytes(row.SubmitFileTime),
                     [Col(PropertyTags.LastModificationTime, PropertyType.Time)] = BitConverter.GetBytes(row.LastModFileTime),
-                    [Col(PropertyTags.ConversationTopic, PropertyType.String)] = Utf16(row.Subject),
-                });
+                    [Col(PropertyTags.ConversationTopic, PropertyType.String)] = Utf16(row.ConversationTopic),
+                };
+                if (row.ConversationIndex != null && row.ConversationIndex.Length > 0)
+                    cells[Col(PropertyTags.ConversationIndex, PropertyType.Binary)] = row.ConversationIndex;
+                if (!string.IsNullOrEmpty(row.DisplayTo))
+                    cells[Col(PropertyTags.DisplayTo, PropertyType.String)] = Utf16(row.DisplayTo);
+                if (!string.IsNullOrEmpty(row.DisplayCc))
+                    cells[Col(PropertyTags.DisplayCc, PropertyType.String)] = Utf16(row.DisplayCc);
+                contents.AddRow(row.RowId, cells);
+            }
             var (contBid, contSub) = Stage(contents.Build());
             _ndb.AddNode(new Nid(NidType.ContentsTable, f.Nid.Index), contBid, contSub, NoNid);
 
@@ -261,33 +462,42 @@ namespace PstBuilder.Messaging
 
         // ----- Messages (streamed on arrival) -----
 
-        // Fixed structural overhead added to PidTagMessageSize beyond the sum of property/recipient/
-        // attachment value bytes. Derived from a real Outlook message (PR_MESSAGE_SIZE minus the summed
-        // value bytes of the message PC, its recipient rows, and its attachment). See size notes.
-        private const int MessageSizeBase = 2234;
-
-        private int StreamMessage(FolderState folder, MessageItem m, int flags)
+        private void AddSpecialFolderId(PropertyContextBuilder pc, ushort propId, SpecialFolder kind)
         {
-            // PidTagMessageSize (0x0E08) and PidTagAttachSize (0x0E20) are computed properties: Outlook (and
-            // scanpst) recompute them as the summed byte-length of the object's property values, so a static
-            // estimate makes scanpst report "row doesn't match sub-object". Compute the exact sums here.
-            var attachSizes = new int[m.Attachments.Count];
-            int sa = 0;
-            for (int i = 0; i < m.Attachments.Count; i++) { attachSizes[i] = AttachmentSize(m.Attachments[i], i); sa += attachSizes[i]; }
-            int sr = 0;
-            foreach (var r in m.Recipients) sr += RecipientRowSize(r);
+            if (_specialFolders.TryGetValue(kind, out var folder))
+                pc.Add(Property.Binary(propId, EntryId.ForNode(_storeUid, folder.Nid)));
+        }
+
+        // Writes a message's blocks and returns where its property context and its subnodes are, with
+        // its size. The caller makes it a node of a folder, or a subnode of an attachment when the
+        // message is attached to another one.
+        private (Bid pc, Bid sub, int size) StageMessage(MessageItem m, int flags, string topic)
+        {
+            // PidTagMessageSize (0x0E08) is a computed property: scanpst recomputes it and reports "row
+            // doesn't match sub-object" when the stored value differs. What it computes is the number of
+            // data bytes the message occupies: the payload of every data block of the message's property
+            // context and of all its subnodes (recipient table, attachment table, attachments and spilled
+            // values), not counting the blocks that only hold the trees together. Verified against the
+            // values scanpst writes when it repairs a file, for messages with and without recipients,
+            // attachments and spilled values. So the subnodes are staged first and their bytes counted,
+            // and the property context is built last, once the total is known.
+            var subEntries = new List<SlEntry>();
+            var recipients = BuildRecipientTable(m);
+            long dataBytes = DataBytes(recipients);
+            var (recipData, recipSub) = Stage(recipients);
+            subEntries.Add(new SlEntry(RecipientTableNid, recipData, recipSub));
+            if (m.Attachments.Count > 0) dataBytes += AddAttachmentSubnodes(m, subEntries);
 
             var props = new List<Property>
             {
                 Property.Unicode(PropertyTags.MessageClass, m.MessageClass),
                 Property.Int32(PropertyTags.MessageFlags, flags),
-                Property.Int32(PropertyTags.Importance, 1),
-                Property.Int32(PropertyTags.Sensitivity, 0),
+                Property.Int32(PropertyTags.Importance, m.Importance),
+                Property.Int32(PropertyTags.Sensitivity, m.Sensitivity),
                 Property.Int32(PropertyTags.MessageStatus, 0),
-                Property.Unicode(PropertyTags.ConversationTopic, m.Subject),
+                Property.Unicode(PropertyTags.ConversationTopic, topic),
                 Property.Unicode(PropertyTags.Subject, m.Subject),
                 Property.Unicode(PropertyTags.Body, m.Body),
-                Property.Unicode(PropertyTags.DisplayTo, m.DisplayTo),
                 Property.Unicode(PropertyTags.SenderName, m.SenderName),
                 Property.Unicode(PropertyTags.SenderEmailAddress, m.SenderEmail),
                 Property.Unicode(PropertyTags.SentRepresentingName, m.SenderName),
@@ -302,34 +512,131 @@ namespace PstBuilder.Messaging
             {
                 props.Add(new Property(PropertyTags.Html, PropertyType.Binary, Encoding.UTF8.GetBytes(m.BodyHtml!)));
                 props.Add(Property.Int32(PropertyTags.NativeBody, NativeBodyHtml));
+                // The HTML is stored as UTF-8 bytes; without the code page a reader has to guess, and
+                // non-ASCII text comes out garbled when the HTML itself declares no charset.
+                props.Add(Property.Int32(PropertyTags.InternetCodepage, PropertyTags.CodepageUtf8));
             }
             else
             {
                 props.Add(Property.Int32(PropertyTags.NativeBody, NativeBodyPlain));
             }
+            AddSender(m, props);
+            AddReplyTo(m, props);
+            // An empty "To" is left out: scanpst removes the property from an item without recipients,
+            // which every contact, appointment, task and note is.
+            if (!string.IsNullOrEmpty(m.DisplayTo))
+                props.Add(Property.Unicode(PropertyTags.DisplayTo, m.DisplayTo));
+            if (!string.IsNullOrEmpty(m.DisplayCc))
+                props.Add(Property.Unicode(PropertyTags.DisplayCc, m.DisplayCc));
+            if (!string.IsNullOrEmpty(m.DisplayBcc))
+                props.Add(Property.Unicode(PropertyTags.DisplayBcc, m.DisplayBcc));
+            if (!string.IsNullOrEmpty(m.InternetMessageId))
+                props.Add(Property.Unicode(PropertyTags.InternetMessageId, m.InternetMessageId!));
+            if (m.ConversationIndex != null && m.ConversationIndex.Length > 0)
+                props.Add(Property.Binary(PropertyTags.ConversationIndex, m.ConversationIndex));
+            if (!string.IsNullOrEmpty(m.InReplyTo))
+                props.Add(Property.Unicode(PropertyTags.InReplyToId, m.InReplyTo!));
+            if (!string.IsNullOrEmpty(m.References))
+                props.Add(Property.Unicode(PropertyTags.InternetReferences, m.References!));
+            if (!string.IsNullOrEmpty(m.TransportHeaders))
+                props.Add(Property.Unicode(PropertyTags.TransportMessageHeaders, m.TransportHeaders!));
+            if (m.Categories.Count > 0)
+            {
+                var keywords = NamedProperty.MultipleText(PropertySets.PublicStrings, ItemsLids.Keywords, m.Categories);
+                props.Add(new Property(_named.Resolve(keywords), keywords.Type, keywords.Data));
+            }
+            AddFollowUpFlag(m, props);
             foreach (var p in m.Properties) props.Add(p);
             foreach (var np in m.NamedProperties) props.Add(new Property(_named.Resolve(np), np.Type, np.Data));
 
-            int smsg = 4; // the PidTagMessageSize int32 (added below) counts toward its own total
-            foreach (var p in props) smsg += p.Data.Length;
-            int messageSize = smsg + sr + sa + MessageSizeBase;
-            props.Add(Property.Int32(PropertyTags.MessageSize, messageSize));
-
-            var pc = new PropertyContextBuilder();
-            foreach (var p in props) pc.Add(p);
-
-            var subEntries = new List<SlEntry>();
-            var (recipData, recipSub) = Stage(BuildRecipientTable(m));
-            subEntries.Add(new SlEntry(RecipientTableNid, recipData, recipSub));
-            if (m.Attachments.Count > 0) AddAttachmentSubnodes(m, subEntries, attachSizes);
-
-            var (pcBid, subBid) = Stage(pc.Build(), subEntries);
-            _ndb.AddNode(m.Nid, pcBid, subBid, folder.Nid);
-            return messageSize;
+            // The size is a 32-bit value stored inside its own property record, so its value does not
+            // change the layout: the property context is built once to measure it and once to store it.
+            int messageSize = checked((int)(dataBytes + DataBytes(BuildMessagePc(props, 0))));
+            var (pcBid, subBid) = Stage(BuildMessagePc(props, messageSize), subEntries);
+            return (pcBid, subBid, messageSize);
         }
 
-        private void AddAttachmentSubnodes(MessageItem m, List<SlEntry> subEntries, int[] attachSizes)
+        // What Outlook needs to treat the sender as someone it can reply to: the kind of address, and
+        // an entry id and a search key built from it. Items without a sender address get none of it.
+        private static void AddSender(MessageItem m, List<Property> props)
         {
+            if (string.IsNullOrEmpty(m.SenderEmail)) return;
+
+            const string Smtp = "SMTP";
+            byte[] entryId = EntryId.OneOff(string.IsNullOrEmpty(m.SenderName) ? m.SenderEmail : m.SenderName, Smtp, m.SenderEmail);
+            byte[] searchKey = EntryId.SearchKey(Smtp, m.SenderEmail);
+            props.Add(Property.Unicode(PropertyTags.SenderAddressType, Smtp));
+            props.Add(Property.Unicode(PropertyTags.SentRepresentingAddressType, Smtp));
+            props.Add(Property.Binary(PropertyTags.SenderEntryId, entryId));
+            props.Add(Property.Binary(PropertyTags.SentRepresentingEntryId, entryId));
+            props.Add(Property.Binary(PropertyTags.SenderSearchKey, searchKey));
+            props.Add(Property.Binary(PropertyTags.SentRepresentingSearchKey, searchKey));
+            props.Add(Property.Unicode(PropertyTags.SenderSmtpAddress, m.SenderEmail));
+            props.Add(Property.Unicode(PropertyTags.SentRepresentingSmtpAddress, m.SenderEmail));
+        }
+
+        private static void AddReplyTo(MessageItem m, List<Property> props)
+        {
+            if (m.ReplyTo.Count == 0) return;
+
+            var entryIds = new List<byte[]>();
+            var names = new List<string>();
+            foreach (var r in m.ReplyTo)
+            {
+                string name = string.IsNullOrEmpty(r.DisplayName) ? r.EmailAddress : r.DisplayName;
+                names.Add(name);
+                entryIds.Add(EntryId.OneOff(name, r.AddressType, r.EmailAddress));
+            }
+            props.Add(Property.Unicode(PropertyTags.ReplyRecipientNames, string.Join("; ", names)));
+            props.Add(Property.Binary(PropertyTags.ReplyRecipientEntries, EntryId.FlatList(entryIds)));
+        }
+
+        private static LtpContent BuildMessagePc(List<Property> props, int messageSize)
+        {
+            var pc = new PropertyContextBuilder();
+            foreach (var p in props) pc.Add(p);
+            pc.Add(Property.Int32(PropertyTags.MessageSize, messageSize));
+            return pc.Build();
+        }
+
+        // The data bytes Stage() stores for a property or table context: its heap blocks, the values
+        // spilled to subnodes and a spilled row matrix.
+        private static long DataBytes(LtpContent content)
+        {
+            long bytes = 0;
+            foreach (var block in content.MainBlocks) bytes += block.Length;
+            foreach (var sn in content.Subnodes) bytes += sn.StreamSource != null ? sn.StreamLength : sn.Data!.Length;
+            if (content.RowMatrix is RowMatrixSpill rm) bytes += DataTreeBuilder.RowMatrixDataSize(rm.Rows.Length, rm.RowSize);
+            return bytes;
+        }
+
+        // The follow-up flag (MS-OXOFLAG). The status drives the flag column of the message list; the
+        // request text is what Outlook shows in the info bar of the message.
+        private void AddFollowUpFlag(MessageItem m, List<Property> props)
+        {
+            if (m.FollowUpFlag == FollowUpFlag.None) return;
+
+            var request = NamedProperty.Text(PropertySets.Common, ItemsLids.FlagRequest, ItemsLids.FlagRequestFollowUp);
+            props.Add(new Property(_named.Resolve(request), request.Type, request.Data));
+
+            if (m.FollowUpFlag == FollowUpFlag.Flagged)
+            {
+                props.Add(Property.Int32(PropertyTags.FlagStatus, PropertyTags.FlagStatusFlagged));
+                props.Add(Property.Int32(PropertyTags.FollowupIcon, PropertyTags.FollowupIconRed));
+                props.Add(Property.Int32(PropertyTags.ToDoItemFlags, PropertyTags.ToDoTimeFlagged));
+            }
+            else
+            {
+                props.Add(Property.Int32(PropertyTags.FlagStatus, PropertyTags.FlagStatusComplete));
+                if (m.FlagCompleteTimeUtc.HasValue)
+                    props.Add(Property.Time(PropertyTags.FlagCompleteTime, m.FlagCompleteTimeUtc.Value));
+            }
+        }
+
+        // Stages the attachment table and the attachments, and returns the data bytes they occupy.
+        private long AddAttachmentSubnodes(MessageItem m, List<SlEntry> subEntries)
+        {
+            long dataBytes = 0;
             var attachTable = new TableContextBuilder()
                 .AddColumn(PropertyTags.AttachSize, PropertyType.Integer32)
                 .AddColumn(PropertyTags.AttachMethod, PropertyType.Integer32)
@@ -342,83 +649,110 @@ namespace PstBuilder.Messaging
             {
                 var att = m.Attachments[i];
                 var attachNid = new Nid(NidType.Attachment, (uint)i);
-                attachTable.AddRow(attachNid.Value, new Dictionary<uint, byte[]>
-                {
-                    [Col(PropertyTags.AttachSize, PropertyType.Integer32)] = BitConverter.GetBytes(attachSizes[i]),
-                    [Col(PropertyTags.AttachMethod, PropertyType.Integer32)] = BitConverter.GetBytes(PropertyTags.AttachByValue),
-                    [Col(PropertyTags.RenderingPosition, PropertyType.Integer32)] = BitConverter.GetBytes(PropertyTags.RenderingPositionNone),
-                    [Col(PropertyTags.AttachFilename, PropertyType.String)] = Utf16(att.FileName),
-                    [Col(PropertyTags.AttachLongFilename, PropertyType.String)] = Utf16(att.FileName),
-                    [Col(PropertyTags.DisplayName, PropertyType.String)] = Utf16(att.FileName),
-                });
 
-                var (aData, aSub) = Stage(BuildAttachmentPc(att, i, attachSizes[i]));
+                // A message attached to the message is written first, as a message of its own; the
+                // attachment then points at it and carries it as a subnode.
+                List<SlEntry>? embeddedEntry = null;
+                (Nid nid, int size)? embedded = null;
+                if (att.EmbeddedMessage != null)
+                {
+                    var inner = att.EmbeddedMessage;
+                    var innerNid = new Nid(NidType.NormalMessage, _nextMessageIdx++);
+                    string topic = inner.ConversationTopic ?? Conversation.StripSubjectPrefixes(inner.Subject);
+                    var (innerPc, innerSub, innerSize) = StageMessage(inner, EffectiveFlags(inner), topic);
+                    embedded = (innerNid, innerSize);
+                    embeddedEntry = new List<SlEntry> { new SlEntry(innerNid, innerPc, innerSub) };
+                    dataBytes += innerSize;
+                }
+
+                var props = BuildAttachmentProps(att, i, embedded);
+                int attachSize = AttachmentSize(props, embedded?.size ?? 0);
+                int method = embedded.HasValue ? PropertyTags.AttachEmbeddedMessage : PropertyTags.AttachByValue;
+                // The row repeats what the attachment itself says, and scanpst compares the two: an
+                // attached message has a name to show but no file name.
+                var row = new Dictionary<uint, byte[]>
+                {
+                    [Col(PropertyTags.AttachSize, PropertyType.Integer32)] = BitConverter.GetBytes(attachSize),
+                    [Col(PropertyTags.AttachMethod, PropertyType.Integer32)] = BitConverter.GetBytes(method),
+                    [Col(PropertyTags.RenderingPosition, PropertyType.Integer32)] = BitConverter.GetBytes(PropertyTags.RenderingPositionNone),
+                    [Col(PropertyTags.DisplayName, PropertyType.String)] = Utf16(att.FileName),
+                };
+                if (!embedded.HasValue)
+                {
+                    row[Col(PropertyTags.AttachFilename, PropertyType.String)] = Utf16(att.FileName);
+                    row[Col(PropertyTags.AttachLongFilename, PropertyType.String)] = Utf16(att.FileName);
+                }
+                attachTable.AddRow(attachNid.Value, row);
+
+                var pc = new PropertyContextBuilder();
+                foreach (var p in props) pc.Add(p);
+                pc.Add(Property.Int32(PropertyTags.AttachSize, attachSize));
+                var attachPc = pc.Build();
+                dataBytes += DataBytes(attachPc);
+                var (aData, aSub) = Stage(attachPc, embeddedEntry);
                 subEntries.Add(new SlEntry(attachNid, aData, aSub));
             }
 
-            var (atData, atSub) = Stage(attachTable.Build());
+            var table = attachTable.Build();
+            dataBytes += DataBytes(table);
+            var (atData, atSub) = Stage(table);
             subEntries.Add(new SlEntry(AttachmentTableNid, atData, atSub));
+            return dataBytes;
         }
 
         // The attachment's non-size properties, in one place so the size sum and the PC never drift.
-        private static List<Property> BuildAttachmentProps(AttachmentItem att, int number)
+        private static List<Property> BuildAttachmentProps(AttachmentItem att, int number, (Nid nid, int size)? embedded)
         {
             var props = new List<Property>
             {
-                Property.Int32(PropertyTags.AttachMethod, PropertyTags.AttachByValue),
+                Property.Int32(PropertyTags.AttachMethod, embedded.HasValue ? PropertyTags.AttachEmbeddedMessage : PropertyTags.AttachByValue),
                 Property.Int32(PropertyTags.AttachNumber, number),
                 Property.Int32(PropertyTags.RenderingPosition, PropertyTags.RenderingPositionNone),
                 Property.Int32(PropertyTags.ObjectType, PropertyTags.ObjectTypeAttachment),
                 Property.Unicode(PropertyTags.DisplayName, att.FileName),
-                Property.Unicode(PropertyTags.AttachFilename, att.FileName),
-                Property.Unicode(PropertyTags.AttachLongFilename, att.FileName),
-                // Byte[] content is stored by value; a stream source is read on demand (never buffered).
-                att.OpenContent != null
-                    ? Property.BinaryStream(PropertyTags.AttachDataBinary, att.OpenContent, att.ContentLength)
-                    : Property.Binary(PropertyTags.AttachDataBinary, att.Content),
             };
+            if (embedded.HasValue)
+            {
+                // An object property holds the id of the subnode the object is in, and its size.
+                var reference = new byte[8];
+                BitConverter.GetBytes(embedded.Value.nid.Value).CopyTo(reference, 0);
+                BitConverter.GetBytes(embedded.Value.size).CopyTo(reference, 4);
+                props.Add(new Property(PropertyTags.AttachDataObject, PropertyType.Object, reference));
+            }
+            else
+            {
+                props.Add(Property.Unicode(PropertyTags.AttachFilename, att.FileName));
+                props.Add(Property.Unicode(PropertyTags.AttachLongFilename, att.FileName));
+                // Byte[] content is stored by value; a stream source is read on demand (never buffered).
+                props.Add(att.OpenContent != null
+                    ? Property.BinaryStream(PropertyTags.AttachDataBinary, att.OpenContent, att.ContentLength)
+                    : Property.Binary(PropertyTags.AttachDataBinary, att.Content));
+            }
             if (!string.IsNullOrEmpty(att.MimeType))
                 props.Add(Property.Unicode(PropertyTags.AttachMimeTag, att.MimeType!));
             if (!string.IsNullOrEmpty(att.ContentId))
                 props.Add(Property.Unicode(PropertyTags.AttachContentId, att.ContentId!));
             if (att.IsInline)
+            {
                 props.Add(Property.Int32(PropertyTags.AttachFlags, PropertyTags.AttachFlagMhtmlRef));
+                // The body shows it, so the attachment list does not have to.
+                props.Add(Property.Bool(PropertyTags.AttachmentHidden, true));
+            }
+            if (att.IsContactPhoto)
+                props.Add(Property.Bool(PropertyTags.AttachmentContactPhoto, true));
             return props;
         }
 
         // PidTagAttachSize = sum of the attachment's property value byte-lengths (incl. the 4-byte size
-        // property itself); overhead 0, confirmed against a real Outlook attachment.
-        private static int AttachmentSize(AttachmentItem att, int number)
+        // property itself); overhead 0, confirmed against a real Outlook attachment. An attached message
+        // counts with its own size in place of the 8-byte reference to it, which is the value scanpst
+        // writes when it repairs such an attachment.
+        private static int AttachmentSize(List<Property> props, int embeddedSize)
         {
-            long s = 4; // PidTagAttachSize (0x0E20) int32 counts toward its own total
-            foreach (var p in BuildAttachmentProps(att, number)) s += p.ValueLength; // ValueLength covers streamed data
+            long s = 4 + embeddedSize; // PidTagAttachSize (0x0E20) int32 counts toward its own total
+            foreach (var p in props)
+                if (p.Type != PropertyType.Object) s += p.ValueLength; // ValueLength covers streamed data
             return checked((int)s);
-        }
-
-        private static LtpContent BuildAttachmentPc(AttachmentItem att, int number, int attachSize)
-        {
-            var pc = new PropertyContextBuilder();
-            foreach (var p in BuildAttachmentProps(att, number)) pc.Add(p);
-            pc.Add(Property.Int32(PropertyTags.AttachSize, attachSize));
-            return pc.Build();
-        }
-
-        // Bytes a recipient row contributes to PidTagMessageSize: the sum of its cached property values
-        // (see BuildRecipientTable) plus the TC LtpRowId/LtpRowVer pair.
-        private static int RecipientRowSize(RecipientItem r)
-        {
-            int dn = (r.DisplayName ?? string.Empty).Length;
-            int email = (r.EmailAddress ?? string.Empty).Length;
-            int at = (r.AddressType ?? string.Empty).Length;
-            return 4 + 4 + 4            // RecipientType, ObjectType, RecipientFlags
-                 + dn * 2               // DisplayName
-                 + email * 2            // EmailAddress
-                 + at * 2               // AddressType
-                 + 1                    // Responsibility
-                 + 4                    // DisplayType
-                 + dn * 2               // AddressBookDisplayNamePrintable
-                 + 1                    // SendRichInfo
-                 + 4 + 4;               // LtpRowId, LtpRowVer
         }
 
         private LtpContent BuildRecipientTable(MessageItem m)
@@ -436,13 +770,21 @@ namespace PstBuilder.Messaging
                 .AddColumn(PropertyTags.SearchKey, PropertyType.Binary)
                 .AddColumn(PropertyTags.DisplayType, PropertyType.Integer32)
                 .AddColumn(PropertyTags.AddressBookDisplayNamePrintable, PropertyType.String)
-                .AddColumn(PropertyTags.SendRichInfo, PropertyType.Boolean);
+                .AddColumn(PropertyTags.SendRichInfo, PropertyType.Boolean)
+                .AddColumn(PropertyTags.RecipientTrackStatus, PropertyType.Integer32);
             foreach (var r in m.Recipients)
-                tc.AddRow(_nextRecipientRowId++, new Dictionary<uint, byte[]>
+            {
+                // The entry id and search key are what lets Outlook address a reply to the recipient.
+                byte[] entryId = EntryId.OneOff(r.DisplayName, r.AddressType, r.EmailAddress);
+                var cells = new Dictionary<uint, byte[]>
                 {
+                    [Col(PropertyTags.RecordKey, PropertyType.Binary)] = entryId,
+                    [Col(PropertyTags.EntryId, PropertyType.Binary)] = entryId,
+                    [Col(PropertyTags.SearchKey, PropertyType.Binary)] = EntryId.SearchKey(r.AddressType, r.EmailAddress),
                     [Col(PropertyTags.RecipientType, PropertyType.Integer32)] = BitConverter.GetBytes(r.RecipientType),
                     [Col(PropertyTags.ObjectType, PropertyType.Integer32)] = BitConverter.GetBytes(PropertyTags.ObjectTypeMailUser),
-                    [Col(PropertyTags.RecipientFlags, PropertyType.Integer32)] = BitConverter.GetBytes(1),
+                    [Col(PropertyTags.RecipientFlags, PropertyType.Integer32)] = BitConverter.GetBytes(
+                        PropertyTags.RecipFlagSendable | (r.IsOrganizer ? PropertyTags.RecipFlagOrganizer : 0)),
                     [Col(PropertyTags.DisplayName, PropertyType.String)] = Utf16(r.DisplayName),
                     [Col(PropertyTags.EmailAddress, PropertyType.String)] = Utf16(r.EmailAddress),
                     [Col(PropertyTags.AddressType, PropertyType.String)] = Utf16(r.AddressType),
@@ -450,18 +792,26 @@ namespace PstBuilder.Messaging
                     [Col(PropertyTags.DisplayType, PropertyType.Integer32)] = BitConverter.GetBytes(0),
                     [Col(PropertyTags.AddressBookDisplayNamePrintable, PropertyType.String)] = Utf16(r.DisplayName),
                     [Col(PropertyTags.SendRichInfo, PropertyType.Boolean)] = new byte[] { 0 },
-                });
+                };
+                if (r.TrackStatus.HasValue)
+                    cells[Col(PropertyTags.RecipientTrackStatus, PropertyType.Integer32)] = BitConverter.GetBytes(r.TrackStatus.Value);
+                tc.AddRow(_nextRecipientRowId++, cells);
+            }
             return tc.Build();
         }
 
         private void BuildStorePc()
         {
+            int folderMask = PropertyTags.FolderMaskIpmSubtree | PropertyTags.FolderMaskWastebasket | PropertyTags.FolderMaskFinder;
+            if (_specialFolders.ContainsKey(SpecialFolder.Inbox)) folderMask |= PropertyTags.FolderMaskInbox;
+            if (_specialFolders.ContainsKey(SpecialFolder.Outbox)) folderMask |= PropertyTags.FolderMaskOutbox;
+            if (_specialFolders.ContainsKey(SpecialFolder.SentItems)) folderMask |= PropertyTags.FolderMaskSentmail;
+
             var pc = new PropertyContextBuilder()
                 .Add(Property.Binary(PropertyTags.RecordKey, _storeUid))
                 .Add(Property.Unicode(PropertyTags.DisplayName, StoreDisplayName))
                 .Add(Property.Int32(PropertyTags.PstPassword, 0))
-                .Add(Property.Int32(PropertyTags.ValidFolderMask,
-                    PropertyTags.FolderMaskIpmSubtree | PropertyTags.FolderMaskWastebasket | PropertyTags.FolderMaskFinder))
+                .Add(Property.Int32(PropertyTags.ValidFolderMask, folderMask))
                 .Add(Property.Int32(PropertyTags.ReplFlags, 0))
                 .Add(Property.Binary(PropertyTags.ReplVersionHistory, Array.Empty<byte>()))
                 .Add(Property.Bool(PropertyTags.PstLrNoRestrictions, true))
@@ -470,6 +820,8 @@ namespace PstBuilder.Messaging
                 .Add(Property.Binary(PropertyTags.IpmSubTreeEntryId, EntryId.ForNode(_storeUid, _topState.Nid)))
                 .Add(Property.Binary(PropertyTags.IpmWastebasketEntryId, EntryId.ForNode(_storeUid, _deletedState.Nid)))
                 .Add(Property.Binary(PropertyTags.FinderEntryId, EntryId.ForNode(_storeUid, _finderState.Nid)));
+            AddSpecialFolderId(pc, PropertyTags.IpmOutboxEntryId, SpecialFolder.Outbox);
+            AddSpecialFolderId(pc, PropertyTags.IpmSentMailEntryId, SpecialFolder.SentItems);
             var (bid, sub) = Stage(pc.Build());
             _ndb.AddNode(Nid.MessageStore, bid, sub, NoNid);
         }
@@ -524,6 +876,13 @@ namespace PstBuilder.Messaging
                 [Col(0x001A, PropertyType.String)] = Utf16(string.Empty),
                 [Col(0x6605, PropertyType.Integer32)] = BitConverter.GetBytes((int)_topState.Nid.Value),
             });
+            // The Inbox is the folder that receives the "IPM" message classes, which is how Outlook finds it.
+            if (_specialFolders.TryGetValue(SpecialFolder.Inbox, out var inbox))
+                receive.AddRow(inbox.Nid.Value, new Dictionary<uint, byte[]>
+                {
+                    [Col(0x001A, PropertyType.String)] = Utf16("IPM"),
+                    [Col(0x6605, PropertyType.Integer32)] = BitConverter.GetBytes((int)inbox.Nid.Value),
+                });
             StageStoreNode(new Nid(0x62B), receive.Build());
 
             // Outgoing queue table (NID 0x64C): empty.
@@ -581,9 +940,29 @@ namespace PstBuilder.Messaging
                 new PropertyContextBuilder().Add(Property.Int32(0x660B, 0)).Build());
 
             // Search-management skeleton nodes Outlook expects to exist (empty NBT entries).
-            foreach (uint nid in new uint[] { 0x1E1, 0x201, 0x261, 0xE41, 0xEC1, 0xF21, 0x2226 })
+            foreach (uint nid in new uint[] { 0x1E1, 0x261, 0xE41, 0xEC1, 0xF21, 0x2226 })
                 _ndb.AddNode(new Nid(nid), NoBid, NoBid, NoNid);
+
+            // Search activity list (NID 0x201): the NIDs of the store's search folders. scanpst reports
+            // "SAL missing entry" for a search folder that is not listed, and lists it when it repairs.
+            _ndb.AddNode(new Nid(0x201), DataTreeBuilder.Build(_ndb, BitConverter.GetBytes(_searchRoot.Nid.Value)), NoBid, NoNid);
+
+            // NID 0xC01, which scanpst calls the HMP: a heap (client signature 0x9C) holding a BTH that
+            // maps a 16-byte replication id to the NID of the folder or message carrying it. Nothing in
+            // this store has such an id, so the map is empty; without the node scanpst reports "HMP not
+            // found - creating". These are the bytes of the node in a store Outlook itself created.
+            _ndb.AddNode(new Nid(0xC01), DataTreeBuilder.Build(_ndb, EmptyReplicationIdMap), NoBid, NoNid);
         }
+
+        private static readonly byte[] EmptyReplicationIdMap =
+        {
+            0x18, 0x00, 0xEC, 0x9C,                         // HNHDR: page map at 0x18, heap signature, client signature
+            0x20, 0x00, 0x00, 0x00,                         // user root: the first heap item
+            0x00, 0x00, 0x00, 0x00,                         // fill levels
+            0x40, 0x00, 0x00, 0x00,                         // item 1: the HID of the BTH header (item 2)
+            0xB5, 0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, // item 2: BTH header, 16-byte keys, 4-byte data, no records
+            0x02, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x10, 0x00, 0x18, 0x00, // page map: two items
+        };
 
         // Builds an empty Table Context with the given data columns (LtpRowId/LtpRowVer added automatically).
         private static LtpContent Tc(params (ushort id, PropertyType type)[] cols)

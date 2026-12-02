@@ -7,22 +7,20 @@ changes.
 
 - **.NET SDK 9.0+** (the SDK builds the `netstandard2.0` and `net8.0` library targets and the `net9.0`
   test/sample projects). Older SDKs may work but CI runs on 9.0.
-- No other tooling is required — the core library has no third-party dependencies; the `.eml` adapter
-  pulls in MimeKit via NuGet automatically.
+- No other tooling is required — the only third-party dependency is MimeKit (used by the `.eml`
+  adapter), which NuGet pulls in automatically.
 
 ## Build and test
 
 ```bash
 dotnet build -c Release
-dotnet test  -c Release      # 70 tests should pass
+dotnet test  -c Release      # all tests should pass
 ```
 
-To produce NuGet packages locally:
+To produce the NuGet package locally (it lands in `./artifacts`):
 
 ```bash
-dotnet pack src/PstBuilder/PstBuilder.csproj -c Release -o ./artifacts
-dotnet pack src/PstBuilder.Eml/PstBuilder.Eml.csproj -c Release -o ./artifacts
-dotnet pack src/PstBuilder.Pim/PstBuilder.Pim.csproj -c Release -o ./artifacts
+dotnet publish
 ```
 
 ### Validating a generated PST
@@ -34,9 +32,16 @@ strict round-trip reader (header CRCs, NBT/BBT signatures + CRCs, every block, e
 PST_VALIDATE_FILE=/path/to/file.pst dotnet test --filter FullyQualifiedName~ValidateExternalFileTests
 ```
 
-The gold standard is still opening the file in real Microsoft Outlook — `scanpst` is stricter than
-Outlook's own loader and reports cosmetic recompute advisories even on files Outlook mounts cleanly (see
-the README's "Known cosmetic notes").
+The gold standard is still opening the file in real Microsoft Outlook and running `scanpst` over it;
+a generated file should get the same `scanpst` verdict as a store Outlook created, with nothing flagged
+(see "What `scanpst` says" in the README).
+
+### Checking a generated PST against real Outlook
+
+[tools/outlook-check](tools/outlook-check/README.md) has scripts that do this for you on a Windows
+machine or VM with classic Outlook: they mount the file in Outlook, list what Outlook sees, and run
+`scanpst` over it. Run them after a change to what gets written. The same page lists what `scanpst`
+reports for a file from this library today, so you can tell a new complaint from a known one.
 
 ## Project layout
 
@@ -44,6 +49,7 @@ the README's "Known cosmetic notes").
 src/PstBuilder            core library        (netstandard2.0 + net8.0)
 src/PstBuilder.Eml        .eml adapter        (MimeKit)
 src/PstBuilder.Pim        .vcf/.ics adapter   (no deps)
+src/PstBuilder.All        the package         (the three assemblies as duplicati-pst-builder)
 tests/PstBuilder.Tests    xUnit tests
 samples/*                 runnable console demos
 docs/ARCHITECTURE.md      plain-English tour of every layer

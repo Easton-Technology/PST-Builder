@@ -42,6 +42,31 @@ namespace PstBuilder.Eml
         }
 
         /// <summary>
+        /// Queues an .eml file into the export session at <paramref name="folderPath"/> without loading
+        /// its attachments: the large ones are read from the file when the message is written (see
+        /// <see cref="EmlMapper.ToMessageItemFromFile"/>). The file must stay in place, unchanged, until
+        /// the session has completed or sealed the part holding the message.
+        /// </summary>
+        public static void AddEmlFile(this PstExportSession session, string folderPath, string path,
+            DateTime? receivedUtc, DateTime? sentUtc, int? flags)
+        {
+            if (session == null) throw new ArgumentNullException(nameof(session));
+            session.AddMessage(folderPath, EmlMapper.ToMessageItemFromFile(path, receivedUtc, sentUtc, flags, EmlMapper.DefaultStreamThreshold));
+        }
+
+        /// <summary>
+        /// Awaitable counterpart to <see cref="AddEmlFile(PstExportSession,string,string,DateTime?,DateTime?,int?)"/>:
+        /// reads the file on the calling thread, then awaits queue space (backpressure) instead of blocking.
+        /// </summary>
+        public static Task AddEmlFileAsync(this PstExportSession session, string folderPath, string path,
+            DateTime? receivedUtc, DateTime? sentUtc, int? flags, CancellationToken cancellationToken)
+        {
+            if (session == null) throw new ArgumentNullException(nameof(session));
+            return session.AddMessageAsync(folderPath, EmlMapper.ToMessageItemFromFile(path, receivedUtc, sentUtc, flags, EmlMapper.DefaultStreamThreshold),
+                cancellationToken: cancellationToken);
+        }
+
+        /// <summary>
         /// Awaitable counterpart to <see cref="AddEml(PstExportSession,string,byte[],DateTime?,DateTime?,int?)"/>:
         /// parses on the calling thread, then awaits queue space (backpressure) instead of blocking.
         /// </summary>

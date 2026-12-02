@@ -33,10 +33,17 @@ namespace PstBuilder.Ltp
         Time = 0x0040,
         /// <summary>16-byte GUID.</summary>
         Guid = 0x0048,
+        /// <summary>An object stored in a subnode, such as a message attached to a message (PtypObject).</summary>
+        Object = 0x000D,
         /// <summary>Binary blob.</summary>
         Binary = 0x0102,
+        /// <summary>Multiple binary blobs (PtypMultipleBinary). Stored variable-length (HNID).</summary>
+        MultipleBinary = 0x1102,
         /// <summary>Multiple 32-bit integers (PtypMultipleInteger32). Stored variable-length (HNID).</summary>
         MultipleInteger32 = 0x1003,
+        /// <summary>Multiple Unicode strings (PtypMultipleString). Stored variable-length (HNID); see
+        /// <see cref="Property.EncodeMultipleUnicode"/> for the value layout.</summary>
+        MultipleString = 0x101F,
     }
 
     /// <summary>Classification helpers for how a property value is stored in a PC/TC.</summary>

@@ -25,12 +25,31 @@ namespace PstBuilder.Messaging
         internal PstPart(string name, PstHeader header, Task whenReady) { Name = name; Header = header; WhenReady = whenReady; }
     }
 
+    /// <summary>An item that could not be written and was left out of the export.</summary>
+    public sealed class ExportItemError
+    {
+        /// <summary>The folder the item was meant for.</summary>
+        public string FolderPath { get; }
+        /// <summary>The subject of the item.</summary>
+        public string Subject { get; }
+        /// <summary>The message class of the item, e.g. IPM.Note.</summary>
+        public string MessageClass { get; }
+        /// <summary>What went wrong.</summary>
+        public Exception Error { get; }
+        internal ExportItemError(string folderPath, string subject, string messageClass, Exception error)
+        {
+            FolderPath = folderPath; Subject = subject; MessageClass = messageClass; Error = error;
+        }
+    }
+
     /// <summary>The result of a completed export: one part per PST file written.</summary>
     public sealed class PstExportResult
     {
         /// <summary>All PST files written, in order.</summary>
         public IReadOnlyList<PstPart> Parts { get; }
-        internal PstExportResult(IReadOnlyList<PstPart> parts) { Parts = parts; }
+        /// <summary>The items that could not be written and were left out.</summary>
+        public IReadOnlyList<ExportItemError> Failures { get; }
+        internal PstExportResult(IReadOnlyList<PstPart> parts, IReadOnlyList<ExportItemError> failures) { Parts = parts; Failures = failures; }
     }
 
     /// <summary>
@@ -58,7 +77,7 @@ namespace PstBuilder.Messaging
     /// PST file once the current one reaches that size; each part is a standalone PST that recreates the
     /// folder tree for the items it holds. <see cref="Complete"/> returns one <see cref="PstPart"/> per file.
     /// Even a plain <see cref="Create(string,string,int,IProgress{ExportProgress},int)"/> (single-file) export
-    /// rolls into numbered parts automatically if it would otherwise exceed the writer's ~3.4 GB single-file
+    /// rolls into numbered parts automatically if it would otherwise exceed the writer's ~47 GB single-file
     /// limit, so a large import never fails on size. Only a caller-owned output stream cannot roll.</para>
     ///
     /// <para><b>Crash resilience.</b> A producer may pause for any length of time (e.g. a source
@@ -83,11 +102,33 @@ namespace PstBuilder.Messaging
             public string FolderPath = string.Empty;
             public MessageItem? Item;
             public string? ContainerClass;
+            // Non-null → gives the folder at FolderPath a standard-folder role; carries no item.
+            public SpecialFolder? Special;
             // Non-null → a checkpoint barrier: the consumer seals the current part in order and completes
             // this with the finalized part (or null if nothing new since the previous part boundary).
             public TaskCompletionSource<PstPart?>? Checkpoint;
         }
 
+        // The standard-folder roles handed out so far; only the consumer thread touches the list.
+        private readonly List<(string Path, SpecialFolder Kind)> _specialFolders = new List<(string, SpecialFolder)>();
+        private long _bytesInFinishedParts;
+        private readonly List<ExportItemError> _failures = new List<ExportItemError>();
+        // Where a resumable export remembers its standard-folder roles between runs; null when it does not.
+        private volatile string? _rolesFile;
+
+        /// <summary>
+        /// When false (the default), an item that cannot be written, for instance because one of its
+        /// attachments cannot be read, is left out and listed in <see cref="Failures"/>, and the export
+        /// goes on. When true, the first such item fails the whole export, as every later call then throws.
+        /// </summary>
+        public bool StopOnItemError { get; set; }
+
+        /// <summary>The items that could not be written so far and were left out.</summary>
+        public IReadOnlyList<ExportItemError> Failures
+        {
+            get { lock (_failures) return _failures.ToArray(); }
+        }
+        private volatile bool _currentPartCounted;
         private readonly Func<int, PstOutputStream> _openOutput; // creates the N-th part (1-based)
         private readonly Func<int, string> _partName;
         private readonly bool _ownsOutputs;
@@ -105,10 +146,10 @@ namespace PstBuilder.Messaging
         private readonly bool _canRoll;                          // true when we own the outputs (can open a new part)
         private readonly long _rollThreshold;                    // roll into the next part at this many bytes
 
-        // Default size at which an unsplit file-backed export rolls into the next numbered part (3 GiB is
-        // within the size validated in real Outlook), and the ceiling no part may cross (just under the
-        // writer's ~3.4 GB region cap, leaving room for the finalize pass).
-        private const long DefaultAutoRollBytes = 3L * 1024 * 1024 * 1024;
+        // Default size at which an unsplit file-backed export rolls into the next numbered part, and the
+        // ceiling no part may cross (just under the writer's region cap, leaving room for the finalize
+        // pass). Both stay below the 50 GB at which Outlook stops accepting a data file.
+        private const long DefaultAutoRollBytes = 44L * 1024 * 1024 * 1024;
         private static readonly long SafeMaxPartBytes = PstConstants.MaxSingleFileBytes - (128L * 1024 * 1024);
 
         private StoreWriter _store;
@@ -155,7 +196,7 @@ namespace PstBuilder.Messaging
         }
 
         /// <summary>Creates a session that writes a PST file at <paramref name="path"/>. Stays a single
-        /// file for ordinary exports; if the data would exceed the writer's ~3.4 GB single-file limit it
+        /// file for ordinary exports; if the data would exceed the writer's ~47 GB single-file limit it
         /// rolls into numbered parts (<paramref name="path"/>, "name-002.ext", …) automatically rather than
         /// failing. Pass <paramref name="progress"/> to receive periodic <see cref="ExportProgress"/> updates
         /// (every <paramref name="progressInterval"/> items, plus a final snapshot). Pass
@@ -220,10 +261,13 @@ namespace PstBuilder.Messaging
         {
             if (maxBytesPerFile != 0 && maxBytesPerFile <= PstConstants.FirstAMapOffset)
                 throw new ArgumentOutOfRangeException(nameof(maxBytesPerFile), "Threshold is unreasonably small.");
-            return new PstExportSession(
+            var session = new PstExportSession(
                 i => new PstOutputStream(new FileStream(PartPath(path, i), FileMode.Create, FileAccess.ReadWrite)),
                 i => PartPath(path, i), ownsOutputs: true, maxBytesPerFile, storeDisplayName, queueCapacity,
                 progress, progressInterval, supportsCheckpoint: true, compress: compress);
+            session._rolesFile = RolesFilePath(path);
+            session.DeleteRolesFile(); // a new export does not take over the roles of an earlier one
+            return session;
         }
 
         /// <summary>
@@ -241,10 +285,13 @@ namespace PstBuilder.Messaging
                 throw new ArgumentOutOfRangeException(nameof(maxBytesPerFile), "Threshold is unreasonably small.");
             int next = 1;
             while (IsCompletePst(PartPath(path, next))) next++;   // first missing/incomplete slot
-            return new PstExportSession(
+            var session = new PstExportSession(
                 i => new PstOutputStream(new FileStream(PartPath(path, i), FileMode.Create, FileAccess.ReadWrite)),
                 i => PartPath(path, i), ownsOutputs: true, maxBytesPerFile, storeDisplayName, queueCapacity,
                 progress, progressInterval, supportsCheckpoint: true, startPartIndex: next, compress: compress);
+            session._rolesFile = RolesFilePath(path);
+            session.LoadRolesFile();
+            return session;
         }
 
         // The file name of the N-th part: part 1 is the given path; later parts get a "-NNN" suffix.
@@ -278,9 +325,18 @@ namespace PstBuilder.Messaging
             catch { return false; }
         }
 
-        /// <summary>Bytes written to the current output so far (lags queued-but-unwritten items). Used by
-        /// size-targeted generation to know when to stop adding content.</summary>
+        /// <summary>
+        /// Bytes written to the current part so far (lags queued-but-unwritten items). It starts again
+        /// from zero whenever the export rolls over into a new part, so it does not say how much has been
+        /// exported in all; <see cref="TotalBytesWritten"/> does.
+        /// </summary>
         public long Position => _output.Position;
+
+        /// <summary>
+        /// Bytes written to all parts so far, the finished ones and the current one (lags
+        /// queued-but-unwritten items). Use this to stop adding content at a size.
+        /// </summary>
+        public long TotalBytesWritten => Interlocked.Read(ref _bytesInFinishedParts) + (_currentPartCounted ? 0 : _output.Position);
 
         // ----- sync producers (block on backpressure) -----
 
@@ -313,6 +369,17 @@ namespace PstBuilder.Messaging
 
         // ----- async producers (await backpressure; cancellable) -----
 
+        /// <summary>
+        /// Gives the folder at <paramref name="folderPath"/> the role of one of Outlook's standard folders
+        /// (creating the folder if needed), in this part and in every later one. Thread-safe.
+        /// </summary>
+        public void SetSpecialFolder(string folderPath, SpecialFolder kind) =>
+            Enqueue(new WorkItem { FolderPath = folderPath, Item = null!, Special = kind });
+
+        /// <summary>Awaitable counterpart to <see cref="SetSpecialFolder"/>. Thread-safe.</summary>
+        public Task SetSpecialFolderAsync(string folderPath, SpecialFolder kind, CancellationToken cancellationToken) =>
+            EnqueueAsync(new WorkItem { FolderPath = folderPath, Item = null!, Special = kind }, cancellationToken);
+
         /// <summary>Awaitably queues a message, awaiting free queue space instead of blocking. Thread-safe.</summary>
         public Task AddMessageAsync(string folderPath, MessageItem item, string? containerClass = null, CancellationToken cancellationToken = default)
         {
@@ -323,6 +390,14 @@ namespace PstBuilder.Messaging
         /// <summary>Awaitably queues a contact. Thread-safe.</summary>
         public Task AddContactAsync(string folderPath, ContactItem contact, CancellationToken cancellationToken = default) =>
             AddMessageAsync(folderPath, contact.ToMessageItem(), "IPF.Contact", cancellationToken);
+
+        /// <summary>Queues a distribution list into a contacts folder. Thread-safe.</summary>
+        public void AddDistributionList(string folderPath, DistributionListItem list) =>
+            AddMessage(folderPath, list.ToMessageItem(), "IPF.Contact");
+
+        /// <summary>Awaitably queues a distribution list into a contacts folder. Thread-safe.</summary>
+        public Task AddDistributionListAsync(string folderPath, DistributionListItem list, CancellationToken cancellationToken) =>
+            AddMessageAsync(folderPath, list.ToMessageItem(), "IPF.Contact", cancellationToken);
 
         /// <summary>Awaitably queues a calendar appointment. Thread-safe.</summary>
         public Task AddAppointmentAsync(string folderPath, AppointmentItem appointment, CancellationToken cancellationToken = default) =>
@@ -410,9 +485,27 @@ namespace PstBuilder.Messaging
                         }
 
                         var folder = _store.GetOrCreateFolder(work.FolderPath, work.ContainerClass);
+                        if (work.Special.HasValue)
+                        {
+                            // Remembered so that every later part gives the same folder the same role.
+                            _specialFolders.RemoveAll(s => s.Kind == work.Special.Value);
+                            _specialFolders.Add((work.FolderPath, work.Special.Value));
+                            _store.SetSpecialFolder(folder, work.Special.Value);
+                            SaveRolesFile();
+                        }
                         if (work.Item != null)
                         {
-                            _store.AddMessage(folder, work.Item);
+                            try
+                            {
+                                _store.AddMessage(folder, work.Item);
+                            }
+                            catch (Exception ex) when (!StopOnItemError && !_store.IsDamaged)
+                            {
+                                // The store undid what it had written of the item, so the export can go on.
+                                lock (_failures)
+                                    _failures.Add(new ExportItemError(work.FolderPath, work.Item.Subject, work.Item.MessageClass, ex));
+                                continue;
+                            }
                             _itemsWritten++;
                             _itemsInCurrentPart++;
                             if (_progress != null && _itemsWritten % _progressInterval == 0)
@@ -439,6 +532,9 @@ namespace PstBuilder.Messaging
         private PstPart FinalizeCurrentPart()
         {
             var header = _store.Complete();
+            // Counted as finished from here on, so the total never includes the part twice.
+            _currentPartCounted = true;
+            Interlocked.Add(ref _bytesInFinishedParts, _output.Position);
             CloseCurrentOutput();
             string rawPath = _partName(_partIndex);
             string name = rawPath;
@@ -466,6 +562,9 @@ namespace PstBuilder.Messaging
             _output = _openOutput(_partIndex);
             _store = new StoreWriter { StoreDisplayName = _displayName };
             _store.Begin(_output);
+            _currentPartCounted = false;
+            foreach (var (path, kind) in _specialFolders)
+                _store.SetSpecialFolder(_store.GetOrCreateFolder(path, null), kind);
             _itemsInCurrentPart = 0;
         }
 
@@ -490,7 +589,8 @@ namespace PstBuilder.Messaging
             FinalizeCurrentPart();
             _progress?.Report(new ExportProgress(_itemsWritten, _output.Position, _partIndex, true));
             if (_compressionTasks.Count > 0) Task.WaitAll(_compressionTasks.ToArray());
-            return new PstExportResult(_parts);
+            DeleteRolesFile();
+            return new PstExportResult(_parts, Failures);
         }
 
         /// <summary>
@@ -514,7 +614,8 @@ namespace PstBuilder.Messaging
                 _progress?.Report(new ExportProgress(_itemsWritten, _output.Position, _partIndex, true));
             }, cancellationToken).ConfigureAwait(false);
             if (_compressionTasks.Count > 0) await Task.WhenAll(_compressionTasks).ConfigureAwait(false);
-            return new PstExportResult(_parts);
+            DeleteRolesFile();
+            return new PstExportResult(_parts, Failures);
         }
 
         /// <inheritdoc/>
@@ -525,7 +626,41 @@ namespace PstBuilder.Messaging
                 // Abandoned without Complete(): stop the consumer without finalizing the (partial) file.
                 _queue.Writer.TryComplete();
                 try { _consumer.GetAwaiter().GetResult(); } catch { /* ignore faults on abandon */ }
+                _store.Dispose();
                 if (_ownsOutputs) _output.Dispose();
+            }
+        }
+
+        // A resumable export keeps its standard-folder roles in a small file next to the first part, so
+        // a run that resumes after a crash gives the folders the same roles without being told again.
+        private static string RolesFilePath(string path) => path + ".roles";
+
+        private void SaveRolesFile()
+        {
+            string? file = _rolesFile;
+            if (file == null) return;
+            var lines = new List<string>();
+            foreach (var (path, kind) in _specialFolders)
+                lines.Add(kind + "\t" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(path)));
+            File.WriteAllLines(file, lines);
+        }
+
+        private void DeleteRolesFile()
+        {
+            string? file = _rolesFile;
+            if (file != null && File.Exists(file)) File.Delete(file);
+        }
+
+        private void LoadRolesFile()
+        {
+            string? file = _rolesFile;
+            if (file == null || !File.Exists(file)) return;
+            foreach (var line in File.ReadAllLines(file))
+            {
+                int tab = line.IndexOf('\t');
+                if (tab <= 0 || !Enum.TryParse<SpecialFolder>(line.Substring(0, tab), out var kind)) continue;
+                try { SetSpecialFolder(System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(tab + 1))), kind); }
+                catch (FormatException) { /* a line that is not ours is left alone */ }
             }
         }
     }

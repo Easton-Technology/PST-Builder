@@ -8,8 +8,8 @@
   -->
 
   <PropertyGroup>
-    <Version>1.3.0</Version>
-    <Authors>PstBuilder contributors</Authors>
+    <Version>1.4.0</Version>
+    <Authors>PstBuilder contributors;Duplicati</Authors>
     <Product>PST Builder</Product>
     <Copyright>Copyright (c) PstBuilder contributors</Copyright>
     <Deterministic>true</Deterministic>

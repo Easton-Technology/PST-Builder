@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 
@@ -77,6 +78,49 @@ namespace PstBuilder.Ltp
         /// <summary>A Unicode (UTF-16LE) string property.</summary>
         public static Property Unicode(ushort propId, string value) =>
             new Property(propId, PropertyType.String, Encoding.Unicode.GetBytes(value ?? string.Empty));
+
+        /// <summary>A multi-valued Unicode string property (PtypMultipleString), e.g. the categories of an item.</summary>
+        public static Property MultipleUnicode(ushort propId, IReadOnlyList<string> values) =>
+            new Property(propId, PropertyType.MultipleString, EncodeMultipleUnicode(values));
+
+        /// <summary>
+        /// Encodes the value of a multi-valued Unicode string property: a count, one offset per string
+        /// (from the start of the value), then the UTF-16LE strings without terminators. MS-PST 2.3.3.4.2.
+        /// </summary>
+        public static byte[] EncodeMultipleUnicode(IReadOnlyList<string> values)
+        {
+            if (values == null) throw new ArgumentNullException(nameof(values));
+
+            var encoded = new byte[values.Count][];
+            for (int i = 0; i < values.Count; i++)
+                encoded[i] = Encoding.Unicode.GetBytes(values[i] ?? string.Empty);
+            return EncodeMultipleBinary(encoded);
+        }
+
+        /// <summary>
+        /// Encodes the value of a multi-valued binary property (PtypMultipleBinary): a count, one offset
+        /// per value (from the start of the encoded value), then the values. MS-PST 2.3.3.4.2.
+        /// </summary>
+        public static byte[] EncodeMultipleBinary(IReadOnlyList<byte[]> values)
+        {
+            if (values == null) throw new ArgumentNullException(nameof(values));
+
+            var encoded = values;
+            int size = 4 + 4 * values.Count;
+            for (int i = 0; i < values.Count; i++)
+                size += encoded[i].Length;
+
+            var data = new byte[size];
+            BitConverter.GetBytes(values.Count).CopyTo(data, 0);
+            int offset = 4 + 4 * values.Count;
+            for (int i = 0; i < values.Count; i++)
+            {
+                BitConverter.GetBytes(offset).CopyTo(data, 4 + 4 * i);
+                encoded[i].CopyTo(data, offset);
+                offset += encoded[i].Length;
+            }
+            return data;
+        }
 
         /// <summary>A binary property.</summary>
         public static Property Binary(ushort propId, byte[] value) =>

@@ -14,8 +14,15 @@ namespace PstBuilder.Messaging
         public string EmailAddress { get; set; } = string.Empty;
         /// <summary>Address type (e.g. "SMTP").</summary>
         public string AddressType { get; set; } = "SMTP";
-        /// <summary>Recipient type (1 = To).</summary>
+        /// <summary>Recipient type (1 = To, 2 = Cc, 3 = Bcc; for a meeting: required, optional, resource).</summary>
         public int RecipientType { get; set; } = PropertyTags.RecipTypeTo;
+        /// <summary>The recipient is the organizer of the meeting.</summary>
+        public bool IsOrganizer { get; set; }
+        /// <summary>
+        /// For an attendee of a meeting: the answer given (0 = none, 1 = organizer, 2 = tentative,
+        /// 3 = accepted, 4 = declined, 5 = not answered). Not written when null.
+        /// </summary>
+        public int? TrackStatus { get; set; }
     }
 
     /// <summary>
@@ -47,6 +54,13 @@ namespace PstBuilder.Messaging
         public string? ContentId { get; set; }
         /// <summary>True for an inline (rendered-in-body) attachment.</summary>
         public bool IsInline { get; set; }
+        /// <summary>The attachment is the picture of the contact it is attached to.</summary>
+        public bool IsContactPhoto { get; set; }
+        /// <summary>
+        /// A message attached to the message. When set, the attachment is stored as an Outlook item that
+        /// opens as a message, with <see cref="FileName"/> as its name; <see cref="Content"/> is not used.
+        /// </summary>
+        public MessageItem? EmbeddedMessage { get; set; }
 
         /// <summary>
         /// Creates a streamed attachment backed by a file on disk: the file is opened and read block by
@@ -84,6 +98,17 @@ namespace PstBuilder.Messaging
         }
     }
 
+    /// <summary>The follow-up flag on a message.</summary>
+    public enum FollowUpFlag
+    {
+        /// <summary>The message is not flagged.</summary>
+        None = 0,
+        /// <summary>The message is flagged for follow-up.</summary>
+        Flagged = 1,
+        /// <summary>The follow-up is marked complete.</summary>
+        Complete = 2,
+    }
+
     /// <summary>A mail message to place in a folder. In plain words: one email (or, with a different
     /// message class, one contact/appointment/task/note) you want to put in the box.</summary>
     public sealed class MessageItem
@@ -98,12 +123,51 @@ namespace PstBuilder.Messaging
         public string? BodyHtml { get; set; }
         /// <summary>"To" display string.</summary>
         public string DisplayTo { get; set; } = string.Empty;
+        /// <summary>"Cc" display string.</summary>
+        public string DisplayCc { get; set; } = string.Empty;
+        /// <summary>"Bcc" display string.</summary>
+        public string DisplayBcc { get; set; } = string.Empty;
         /// <summary>Sender display name (shown in the "From" column).</summary>
         public string SenderName { get; set; } = string.Empty;
         /// <summary>Sender email address.</summary>
         public string SenderEmail { get; set; } = string.Empty;
         /// <summary>Message flags (0x01 = read).</summary>
         public int Flags { get; set; } = PropertyTags.MsgFlagRead;
+        /// <summary>The message is a draft: Outlook opens it for editing instead of for reading.</summary>
+        public bool IsDraft { get; set; }
+        /// <summary>The message was sent by the owner of the mailbox, as the messages in Sent Items are.</summary>
+        public bool IsFromMe { get; set; }
+        /// <summary>
+        /// The conversation topic: the subject of the first message of the conversation, without reply
+        /// prefixes. When null, it is derived from <see cref="Subject"/>.
+        /// </summary>
+        public string? ConversationTopic { get; set; }
+        /// <summary>
+        /// The conversation index (see <see cref="Conversation"/>). Messages whose index carries the same
+        /// 16-byte id at offset 6 belong to one conversation. Not written when null.
+        /// </summary>
+        public byte[]? ConversationIndex { get; set; }
+        /// <summary>The In-Reply-To header, including the angle brackets. Not written when empty.</summary>
+        public string? InReplyTo { get; set; }
+        /// <summary>The References header: message ids separated by spaces. Not written when empty.</summary>
+        public string? References { get; set; }
+        /// <summary>The internet headers the message arrived with, as text. Not written when empty.</summary>
+        public string? TransportHeaders { get; set; }
+        /// <summary>Importance (0 = low, 1 = normal, 2 = high).</summary>
+        public int Importance { get; set; } = PropertyTags.ImportanceNormal;
+        /// <summary>Sensitivity (0 = normal, 1 = personal, 2 = private, 3 = confidential).</summary>
+        public int Sensitivity { get; set; } = PropertyTags.SensitivityNormal;
+        /// <summary>The Message-ID header, including the angle brackets. Not written when empty.</summary>
+        public string? InternetMessageId { get; set; }
+        /// <summary>Categories (shown as coloured labels in Outlook).</summary>
+        public List<string> Categories { get; } = new List<string>();
+        /// <summary>
+        /// Follow-up flag. The flag shows in the message list; the start and due dates that drive the
+        /// To-Do bar are not written.
+        /// </summary>
+        public FollowUpFlag FollowUpFlag { get; set; } = FollowUpFlag.None;
+        /// <summary>When the follow-up was completed (UTC). Only used with <see cref="Messaging.FollowUpFlag.Complete"/>.</summary>
+        public DateTime? FlagCompleteTimeUtc { get; set; }
         /// <summary>Delivery time (UTC).</summary>
         public DateTime DeliveryTimeUtc { get; set; } = DateTime.UtcNow;
         /// <summary>Submit time (UTC).</summary>
@@ -114,6 +178,8 @@ namespace PstBuilder.Messaging
         public DateTime LastModificationTimeUtc { get; set; } = DateTime.UtcNow;
         /// <summary>Recipients.</summary>
         public List<RecipientItem> Recipients { get; } = new List<RecipientItem>();
+        /// <summary>The addresses a reply goes to when they are not the sender's (the Reply-To header).</summary>
+        public List<RecipientItem> ReplyTo { get; } = new List<RecipientItem>();
         /// <summary>Attachments.</summary>
         public List<AttachmentItem> Attachments { get; } = new List<AttachmentItem>();
         /// <summary>Additional standard (already-resolved) properties, e.g. for non-mail item types.</summary>
@@ -132,6 +198,8 @@ namespace PstBuilder.Messaging
         public string Name { get; set; } = string.Empty;
         /// <summary>Container class (PidTagContainerClass), e.g. "IPF.Contact", "IPF.Appointment".</summary>
         public string? ContainerClass { get; set; }
+        /// <summary>The role of the folder, if Outlook is to treat it as one of its standard folders.</summary>
+        public SpecialFolder? SpecialFolder { get; set; }
         /// <summary>Child folders.</summary>
         public List<FolderItem> Subfolders { get; } = new List<FolderItem>();
         /// <summary>Messages contained directly in this folder.</summary>

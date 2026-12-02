@@ -120,6 +120,20 @@ namespace PstBuilder.Ndb
         /// flat 8176-chunked stream instead makes rows straddle block boundaries and the reader desyncs
         /// (scanpst: "bad row count" + spurious "missing required column").
         /// </summary>
+        /// <summary>
+        /// The number of data bytes <see cref="BuildRowMatrix"/> stores for a row matrix: every block
+        /// but the last is padded to a full block, so this can be more than the rows themselves.
+        /// </summary>
+        public static long RowMatrixDataSize(int rowsLength, int rowSize)
+        {
+            if (rowSize <= 0) throw new ArgumentOutOfRangeException(nameof(rowSize));
+            if (rowsLength <= LeafData) return rowsLength;
+
+            int bytesPerBlock = (LeafData / rowSize) * rowSize;
+            int fullBlocks = (rowsLength - 1) / bytesPerBlock;
+            return (long)fullBlocks * LeafData + (rowsLength - fullBlocks * bytesPerBlock);
+        }
+
         public static Bid BuildRowMatrix(NdbWriter ndb, byte[] rows, int rowSize)
         {
             if (ndb == null) throw new ArgumentNullException(nameof(ndb));
