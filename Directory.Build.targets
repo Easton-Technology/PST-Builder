@@ -6,6 +6,13 @@
     package metadata; tests and samples opt out.
   -->
 
+  <!-- Pin the shipped libraries' package graph (versions + content hashes) in a committed
+       packages.lock.json per project. Set here, not in Directory.Build.props, so it can see IsPackable;
+       restore evaluates the whole project, so a property set here still applies to it. -->
+  <PropertyGroup Condition="'$(IsPackable)' != 'false'">
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+
   <PropertyGroup Condition="'$(IsPackable)' != 'false'">
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ml-ls/PST-Builder</PackageProjectUrl>
