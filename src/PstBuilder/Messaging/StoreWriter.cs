@@ -32,6 +32,7 @@ namespace PstBuilder.Messaging
         public long SubmitFileTime;
         public long LastModFileTime;
         public int Size;
+        public int Importance;
     }
 
     /// <summary>
@@ -156,6 +157,7 @@ namespace PstBuilder.Messaging
                 DeliveryFileTime = m.DeliveryTimeUtc.ToFileTimeUtc(),
                 SubmitFileTime = m.SubmitTimeUtc.ToFileTimeUtc(),
                 LastModFileTime = m.LastModificationTimeUtc.ToFileTimeUtc(),
+                Importance = m.Importance,
                 Size = messageSize, // must equal the message's PidTagMessageSize (scanpst compares them)
             });
         }
@@ -243,7 +245,7 @@ namespace PstBuilder.Messaging
                     [Col(PropertyTags.MessageDeliveryTime, PropertyType.Time)] = BitConverter.GetBytes(row.DeliveryFileTime),
                     [Col(PropertyTags.MessageSize, PropertyType.Integer32)] = BitConverter.GetBytes(row.Size),
                     [Col(PropertyTags.DisplayTo, PropertyType.String)] = Utf16(row.DisplayTo),
-                    [Col(PropertyTags.Importance, PropertyType.Integer32)] = BitConverter.GetBytes(1),
+                    [Col(PropertyTags.Importance, PropertyType.Integer32)] = BitConverter.GetBytes(row.Importance),
                     [Col(PropertyTags.Sensitivity, PropertyType.Integer32)] = BitConverter.GetBytes(0),
                     [Col(PropertyTags.MessageStatus, PropertyType.Integer32)] = BitConverter.GetBytes(0),
                     [Col(PropertyTags.ClientSubmitTime, PropertyType.Time)] = BitConverter.GetBytes(row.SubmitFileTime),
@@ -281,7 +283,7 @@ namespace PstBuilder.Messaging
             {
                 Property.Unicode(PropertyTags.MessageClass, m.MessageClass),
                 Property.Int32(PropertyTags.MessageFlags, flags),
-                Property.Int32(PropertyTags.Importance, 1),
+                Property.Int32(PropertyTags.Importance, m.Importance),
                 Property.Int32(PropertyTags.Sensitivity, 0),
                 Property.Int32(PropertyTags.MessageStatus, 0),
                 Property.Unicode(PropertyTags.ConversationTopic, m.Subject),

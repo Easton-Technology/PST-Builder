@@ -102,6 +102,8 @@ namespace PstBuilder.Messaging
         public string SenderName { get; set; } = string.Empty;
         /// <summary>Sender email address.</summary>
         public string SenderEmail { get; set; } = string.Empty;
+        /// <summary>PidTagImportance: 0 = low, 1 = normal (default), 2 = high.</summary>
+        public int Importance { get; set; } = 1;
         /// <summary>Message flags (0x01 = read).</summary>
         public int Flags { get; set; } = PropertyTags.MsgFlagRead;
         /// <summary>Delivery time (UTC).</summary>
