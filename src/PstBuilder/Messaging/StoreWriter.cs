@@ -62,6 +62,9 @@ namespace PstBuilder.Messaging
         private FolderState _topState = null!, _deletedState = null!, _finderState = null!, _searchRoot = null!;
         private readonly List<FolderState> _allFolders = new List<FolderState>();
         private readonly Dictionary<string, FolderState> _folderByPath = new Dictionary<string, FolderState>(StringComparer.OrdinalIgnoreCase);
+        // Exact-segment folders: (parent, name) with ordinal (case-sensitive) name comparison.
+        private readonly Dictionary<(FolderState Parent, string Name), FolderState> _folderBySegment =
+            new Dictionary<(FolderState Parent, string Name), FolderState>();
         private uint _nextFolderIdx;
         private uint _nextMessageIdx;
         private uint _nextRecipientRowId;
@@ -135,6 +138,39 @@ namespace PstBuilder.Messaging
             if (!string.IsNullOrEmpty(containerClass) && string.IsNullOrEmpty(current.ContainerClass))
                 current.ContainerClass = containerClass;
             return current;
+        }
+
+        /// <summary>
+        /// Resolves (creating as needed) a folder by exact name segments under the IPM subtree. Unlike
+        /// <see cref="GetOrCreateFolder(string, string)"/>, a segment is never split on '/' or '' and names compare ordinally
+        /// (case-sensitive), so "a/b" is one folder and "Case" and "case" are two. An empty list is the IPM
+        /// subtree itself. Folders created this way are tracked apart from <see cref="GetOrCreateFolder(string, string)"/>'s,
+        /// so use one addressing style per store.
+        /// </summary>
+        public FolderState GetOrCreateFolder(IReadOnlyList<string> segments, string? containerClass = null)
+        {
+            ValidateSegments(segments);
+            var current = _topState;
+            foreach (var segment in segments)
+            {
+                if (!_folderBySegment.TryGetValue((current, segment), out var next))
+                {
+                    next = NewChild(current, segment, null);
+                    _folderBySegment[(current, segment)] = next;
+                }
+                current = next;
+            }
+            if (!string.IsNullOrEmpty(containerClass) && string.IsNullOrEmpty(current.ContainerClass))
+                current.ContainerClass = containerClass;
+            return current;
+        }
+
+        internal static void ValidateSegments(IReadOnlyList<string> segments)
+        {
+            if (segments == null) throw new ArgumentNullException(nameof(segments));
+            for (int i = 0; i < segments.Count; i++)
+                if (string.IsNullOrEmpty(segments[i]))
+                    throw new ArgumentException($"Folder segment {i} is null or empty.", nameof(segments));
         }
 
         /// <summary>Streams a message into <paramref name="folder"/>, releasing its body/attachment bytes after write.</summary>

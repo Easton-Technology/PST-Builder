@@ -81,6 +81,7 @@ namespace PstBuilder.Messaging
         private sealed class WorkItem
         {
             public string FolderPath = string.Empty;
+            public string[]? FolderSegments; // non-null â†’ exact segments (see AddMessage(string[], â€¦))
             public MessageItem? Item;
             public string? ContainerClass;
             // Non-null → a checkpoint barrier: the consumer seals the current part in order and completes
@@ -291,6 +292,29 @@ namespace PstBuilder.Messaging
             Enqueue(new WorkItem { FolderPath = folderPath, Item = item, ContainerClass = containerClass });
         }
 
+        /// <summary>
+        /// Queues a fully-built message into the folder named by <paramref name="folderSegments"/>, one folder
+        /// name per element. A segment is never split on '/' or '\' and names compare ordinally (case-sensitive),
+        /// so <c>{ "a/b" }</c> is a single folder and <c>{ "Case" }</c> and <c>{ "case" }</c> are two. An empty
+        /// array is the top of the IPM subtree. Use one addressing style (path or segments) per session.
+        /// Thread-safe; blocks if the queue is full.
+        /// </summary>
+        public void AddMessage(string[] folderSegments, MessageItem item, string? containerClass = null) =>
+            Enqueue(SegmentsWork(folderSegments, item, containerClass));
+
+        /// <summary>Awaitable counterpart to <see cref="AddMessage(string[],MessageItem,string)"/>. Thread-safe.</summary>
+        public Task AddMessageAsync(string[] folderSegments, MessageItem item, string? containerClass = null,
+            CancellationToken cancellationToken = default) =>
+            EnqueueAsync(SegmentsWork(folderSegments, item, containerClass), cancellationToken);
+
+        private static WorkItem SegmentsWork(string[] folderSegments, MessageItem item, string? containerClass)
+        {
+            StoreWriter.ValidateSegments(folderSegments);
+            if (item == null) throw new ArgumentNullException(nameof(item));
+            // Copy: the caller may reuse its array before the consumer gets to this item.
+            return new WorkItem { FolderSegments = (string[])folderSegments.Clone(), Item = item, ContainerClass = containerClass };
+        }
+
         /// <summary>Queues a contact. Thread-safe.</summary>
         public void AddContact(string folderPath, ContactItem contact) =>
             AddMessage(folderPath, contact.ToMessageItem(), "IPF.Contact");
@@ -409,7 +433,9 @@ namespace PstBuilder.Messaging
                             continue;
                         }
 
-                        var folder = _store.GetOrCreateFolder(work.FolderPath, work.ContainerClass);
+                        var folder = work.FolderSegments != null
+                            ? _store.GetOrCreateFolder(work.FolderSegments, work.ContainerClass)
+                            : _store.GetOrCreateFolder(work.FolderPath, work.ContainerClass);
                         if (work.Item != null)
                         {
                             _store.AddMessage(folder, work.Item);
