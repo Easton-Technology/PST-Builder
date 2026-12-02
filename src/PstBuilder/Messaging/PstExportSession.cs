@@ -409,6 +409,14 @@ namespace PstBuilder.Messaging
                             continue;
                         }
 
+                        // Roll BEFORE a message that would carry this part past the threshold: checking only
+                        // after the write let one large message overshoot it, and near the single-file ceiling
+                        // (MaxAMapRegions) that makes the writer throw. A part never rolls while still empty,
+                        // so a single item larger than a part is still written (into a part of its own).
+                        if (work.Item != null && _canRoll && _itemsInCurrentPart > 0
+                            && _output.Position + EstimateWrittenBytes(work.Item) > _rollThreshold)
+                            RollToNextPart();
+
                         var folder = _store.GetOrCreateFolder(work.FolderPath, work.ContainerClass);
                         if (work.Item != null)
                         {
@@ -430,6 +438,25 @@ namespace PstBuilder.Messaging
                     pending.Checkpoint?.TrySetException(
                         new InvalidOperationException("Export failed; see inner exception.", ex));
             }
+        }
+
+        // A generous upper estimate of the bytes a message adds to the file: property values (UTF-16 strings,
+        // UTF-8 HTML, attachment data) plus block/page overhead and a fixed allowance for the PC, tables and
+        // recipients. Over-estimating only rolls a little early; the threshold itself sits well below the
+        // hard ceiling, so the estimate does not need to be exact.
+        internal static long EstimateWrittenBytes(MessageItem m)
+        {
+            long bytes = 8192;
+            bytes += 2L * ((m.Subject?.Length ?? 0) * 2 + (m.Body?.Length ?? 0) + (m.DisplayTo?.Length ?? 0)
+                           + (m.SenderName?.Length ?? 0) * 2 + (m.SenderEmail?.Length ?? 0) * 2);
+            if (m.BodyHtml != null) bytes += System.Text.Encoding.UTF8.GetByteCount(m.BodyHtml);
+            bytes += m.Recipients.Count * 1024L;
+            foreach (var p in m.Properties) bytes += p.ValueLength + 16;
+            foreach (var np in m.NamedProperties) bytes += (np.Data?.Length ?? 0) + 16;
+            foreach (var a in m.Attachments)
+                bytes += 2048 + 6L * (a.FileName?.Length ?? 0)
+                         + (a.OpenContent != null ? a.ContentLength : (a.Content?.Length ?? 0));
+            return bytes + bytes / 32; // ~3% for block trailers, alignment, data-tree and map pages
         }
 
         // Finalizes the current store, closes its output, and (if enabled) kicks off background
