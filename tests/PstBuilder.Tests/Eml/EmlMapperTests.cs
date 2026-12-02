@@ -49,6 +49,27 @@ namespace PstBuilder.Tests.Eml
             Assert.Contains("Bob Tester", msg.DisplayTo);
         }
 
+        [Fact]
+        public void RecipientWithoutAnAddressLosesItsQuotes()
+        {
+            // How Exchange writes a recipient of a draft that was typed and never resolved
+            const string eml =
+                "To: \"me@example.com\", \"Just A Name\", Bob <bob@example.com>\r\n" +
+                "Reply-To: \"reply@example.com\"\r\n" +
+                "Subject: Hello\r\n" +
+                "MIME-Version: 1.0\r\n" +
+                "Content-Type: text/plain; charset=utf-8\r\n\r\n" +
+                "Hi there\r\n";
+
+            var msg = EmlMapper.ToMessageItem(Encoding.ASCII.GetBytes(eml));
+
+            Assert.Equal(
+                new[] { "me@example.com|me@example.com", "Just A Name|", "Bob|bob@example.com" },
+                msg.Recipients.Select(r => r.DisplayName + "|" + r.EmailAddress).ToArray());
+            Assert.Equal("me@example.com; Just A Name; Bob", msg.DisplayTo);
+            Assert.Equal("reply@example.com|reply@example.com", msg.ReplyTo.Select(r => r.DisplayName + "|" + r.EmailAddress).Single());
+        }
+
         private static readonly byte[] BigPayload = CreatePayload(200_000);
 
         private static byte[] CreatePayload(int size)

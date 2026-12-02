@@ -253,8 +253,8 @@ namespace PstBuilder.Eml
                 Flags = flags ?? PropertyTags.MsgFlagRead,
                 Importance = MapImportance(mime),
                 Sensitivity = MapSensitivity(mime.Headers["Sensitivity"]),
-                SenderName = sender?.Name ?? sender?.Address ?? string.Empty,
-                SenderEmail = sender?.Address ?? string.Empty,
+                SenderName = sender == null ? string.Empty : DisplayNameOf(sender),
+                SenderEmail = sender == null ? string.Empty : AddressOf(sender),
                 DisplayTo = JoinNames(mime.To),
                 DisplayCc = JoinNames(mime.Cc),
                 DisplayBcc = JoinNames(mime.Bcc),
@@ -281,8 +281,8 @@ namespace PstBuilder.Eml
             {
                 msg.ReplyTo.Add(new RecipientItem
                 {
-                    DisplayName = (string.IsNullOrEmpty(mailbox.Name) ? mailbox.Address : mailbox.Name) ?? string.Empty,
-                    EmailAddress = mailbox.Address ?? string.Empty,
+                    DisplayName = DisplayNameOf(mailbox),
+                    EmailAddress = AddressOf(mailbox),
                     AddressType = "SMTP",
                 });
             }
@@ -461,8 +461,8 @@ namespace PstBuilder.Eml
             {
                 msg.Recipients.Add(new RecipientItem
                 {
-                    DisplayName = (string.IsNullOrEmpty(mailbox.Name) ? mailbox.Address : mailbox.Name) ?? string.Empty,
-                    EmailAddress = mailbox.Address ?? string.Empty,
+                    DisplayName = DisplayNameOf(mailbox),
+                    EmailAddress = AddressOf(mailbox),
                     AddressType = "SMTP",
                     RecipientType = recipientType,
                 });
@@ -475,8 +475,50 @@ namespace PstBuilder.Eml
         private static string JoinNames(InternetAddressList list)
         {
             if (list == null) return string.Empty;
-            var names = list.Mailboxes.Select(m => string.IsNullOrEmpty(m.Name) ? m.Address : m.Name);
+            var names = list.Mailboxes.Select(DisplayNameOf);
             return string.Join("; ", names);
+        }
+
+        /// <summary>
+        /// The text of a mailbox that is only a quoted string, such as <c>"me@example.com"</c>,
+        /// or null for any other mailbox. Exchange writes a recipient that was typed and never
+        /// resolved this way, and the parser returns it as the address with the quotes kept.
+        /// </summary>
+        private static string? QuotedText(MailboxAddress mailbox)
+        {
+            var address = mailbox.Address;
+            if (address == null || address.Length < 2 || address[0] != '"' || address[address.Length - 1] != '"')
+                return null;
+
+            var text = new StringBuilder(address.Length);
+            for (int i = 1; i < address.Length - 1; i++)
+            {
+                // A backslash quotes the character after it
+                if (address[i] == '\\' && i + 1 < address.Length - 1) i++;
+                else if (address[i] == '"') return null; // more than one quoted string: a real address with a quoted local part
+                text.Append(address[i]);
+            }
+
+            return text.ToString().Trim();
+        }
+
+        /// <summary>The name a mailbox is shown with: its name, or its address when it has no name.</summary>
+        private static string DisplayNameOf(MailboxAddress mailbox)
+        {
+            if (!string.IsNullOrEmpty(mailbox.Name)) return mailbox.Name;
+            return QuotedText(mailbox) ?? mailbox.Address ?? string.Empty;
+        }
+
+        /// <summary>The e-mail address of a mailbox, which is empty when it only has a name.</summary>
+        private static string AddressOf(MailboxAddress mailbox)
+        {
+            var quoted = QuotedText(mailbox);
+            if (quoted == null) return mailbox.Address ?? string.Empty;
+
+            // The quoted text is the address when it looks like one, and otherwise only a name
+            int at = quoted.IndexOf('@');
+            bool isAddress = at > 0 && at == quoted.LastIndexOf('@') && at < quoted.Length - 1 && !quoted.Any(char.IsWhiteSpace);
+            return isAddress ? quoted : string.Empty;
         }
 
         /// <summary>A write-only stream that counts the bytes written to it and keeps none of them.</summary>
