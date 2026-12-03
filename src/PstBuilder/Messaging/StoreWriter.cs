@@ -771,7 +771,9 @@ namespace PstBuilder.Messaging
                 .AddColumn(PropertyTags.DisplayType, PropertyType.Integer32)
                 .AddColumn(PropertyTags.AddressBookDisplayNamePrintable, PropertyType.String)
                 .AddColumn(PropertyTags.SendRichInfo, PropertyType.Boolean)
-                .AddColumn(PropertyTags.RecipientTrackStatus, PropertyType.Integer32);
+                .AddColumn(PropertyTags.RecipientTrackStatus, PropertyType.Integer32)
+                .AddColumn(PropertyTags.SmtpAddress, PropertyType.String)
+                .AddColumn(PropertyTags.RecipientEntryId, PropertyType.Binary);
             foreach (var r in m.Recipients)
             {
                 // The entry id and search key are what lets Outlook address a reply to the recipient.
@@ -793,6 +795,9 @@ namespace PstBuilder.Messaging
                     [Col(PropertyTags.AddressBookDisplayNamePrintable, PropertyType.String)] = Utf16(r.DisplayName),
                     [Col(PropertyTags.SendRichInfo, PropertyType.Boolean)] = new byte[] { 0 },
                 };
+                cells[Col(PropertyTags.RecipientEntryId, PropertyType.Binary)] = entryId;
+                if (string.Equals(r.AddressType, "SMTP", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(r.EmailAddress))
+                    cells[Col(PropertyTags.SmtpAddress, PropertyType.String)] = Utf16(r.EmailAddress);
                 if (r.TrackStatus.HasValue)
                     cells[Col(PropertyTags.RecipientTrackStatus, PropertyType.Integer32)] = BitConverter.GetBytes(r.TrackStatus.Value);
                 tc.AddRow(_nextRecipientRowId++, cells);
