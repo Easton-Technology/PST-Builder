@@ -16,11 +16,49 @@ namespace PstBuilder.Messaging
         private readonly FileStream _file;
         private readonly BinaryWriter _writer;
 
-        public RowSpool()
+        internal const string FilePrefix = "pstbuilder-rows-";
+
+        /// <summary>Opens a spool in <paramref name="directory"/> (the system temp folder when null). The rows
+        /// hold subjects and names, so a caller that keeps mail inside one folder can keep the spool there too.</summary>
+        public RowSpool(string? directory = null)
         {
-            string path = Path.Combine(Path.GetTempPath(), "pstbuilder-rows-" + Guid.NewGuid().ToString("N") + ".tmp");
+            string dir = string.IsNullOrEmpty(directory) ? Path.GetTempPath() : directory!;
+            SweepStale(dir, TimeSpan.FromDays(1)); // what a killed process left (Windows; Unix unlinks at once)
+            string path = Path.Combine(dir, FilePrefix + Guid.NewGuid().ToString("N") + ".tmp");
             _file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1 << 16, FileOptions.DeleteOnClose);
             _writer = new BinaryWriter(_file, Encoding.UTF8, leaveOpen: true);
+            // On Unix an open file can be unlinked and stays readable through its handle: removing the name
+            // now means a killed process leaves nothing behind. Windows keeps DeleteOnClose (and the sweep).
+            if (Path.DirectorySeparatorChar == '/')
+            {
+                try { File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        /// <summary>Deletes spool files in <paramref name="directory"/> left by a process that was killed
+        /// (DeleteOnClose never ran). Only files untouched for <paramref name="olderThan"/> are removed, so a
+        /// spool of another export running at the same time is left alone. Best effort.</summary>
+        public static int SweepStale(string? directory, TimeSpan olderThan)
+        {
+            string dir = string.IsNullOrEmpty(directory) ? Path.GetTempPath() : directory!;
+            int removed = 0;
+            try
+            {
+                foreach (var f in Directory.EnumerateFiles(dir, FilePrefix + "*.tmp"))
+                {
+                    try
+                    {
+                        if (DateTime.UtcNow - File.GetLastWriteTimeUtc(f) < olderThan) continue;
+                        File.Delete(f);
+                        removed++;
+                    }
+                    catch (IOException) { } // still open (Windows): in use, not stale
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return removed;
         }
 
         /// <summary>Writes a run of rows at the end of the spool and returns where it starts.</summary>
