@@ -484,6 +484,13 @@ namespace PstBuilder.Messaging
                             continue;
                         }
 
+                        // Roll BEFORE a message that would carry this part past the threshold: checking only
+                        // after the write lets one large message overshoot it. A part never rolls while still
+                        // empty, so a single item larger than a part is still written (into a part of its own).
+                        if (work.Item != null && _canRoll && _itemsInCurrentPart > 0
+                            && _output.Position + EstimateWrittenBytes(work.Item) > _rollThreshold)
+                            RollToNextPart();
+
                         var folder = _store.GetOrCreateFolder(work.FolderPath, work.ContainerClass);
                         if (work.Special.HasValue)
                         {
@@ -566,6 +573,25 @@ namespace PstBuilder.Messaging
             foreach (var (path, kind) in _specialFolders)
                 _store.SetSpecialFolder(_store.GetOrCreateFolder(path, null), kind);
             _itemsInCurrentPart = 0;
+        }
+
+        // A generous upper estimate of the bytes a message adds to the file. Over-estimating only rolls a
+        // little early; the threshold sits well below the hard ceiling, so it does not need to be exact.
+        internal static long EstimateWrittenBytes(MessageItem m)
+        {
+            long bytes = 8192;
+            bytes += 2L * ((m.Subject?.Length ?? 0) * 2 + (m.Body?.Length ?? 0) + (m.DisplayTo?.Length ?? 0)
+                           + (m.DisplayCc?.Length ?? 0) + (m.TransportHeaders?.Length ?? 0)
+                           + (m.SenderName?.Length ?? 0) * 4 + (m.SenderEmail?.Length ?? 0) * 6);
+            if (m.BodyHtml != null) bytes += System.Text.Encoding.UTF8.GetByteCount(m.BodyHtml);
+            bytes += (m.Recipients.Count + m.ReplyTo.Count) * 1024L;
+            foreach (var p in m.Properties) bytes += p.ValueLength + 16;
+            foreach (var np in m.NamedProperties) bytes += (np.Data?.Length ?? 0) + 16;
+            foreach (var a in m.Attachments)
+                bytes += 2048 + 6L * (a.FileName?.Length ?? 0)
+                         + (a.OpenContent != null ? a.ContentLength : (a.Content?.Length ?? 0))
+                         + (a.EmbeddedMessage != null ? EstimateWrittenBytes(a.EmbeddedMessage) : 0);
+            return bytes + bytes / 32; // ~3% for block trailers, alignment, data-tree and map pages
         }
 
         // Seals the current part durably and opens the next; used by size-based splitting and Checkpoint.
