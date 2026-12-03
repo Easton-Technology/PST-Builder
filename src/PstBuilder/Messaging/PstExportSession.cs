@@ -123,6 +123,15 @@ namespace PstBuilder.Messaging
         /// </summary>
         public bool StopOnItemError { get; set; }
 
+        private volatile bool _caseSensitiveFolderNames;
+
+        /// <summary>See <see cref="StoreWriter.CaseSensitiveFolderNames"/>. Set it before adding items.</summary>
+        public bool CaseSensitiveFolderNames
+        {
+            get => _caseSensitiveFolderNames;
+            set { _caseSensitiveFolderNames = value; _store.CaseSensitiveFolderNames = value; }
+        }
+
         /// <summary>The items that could not be written so far and were left out.</summary>
         public IReadOnlyList<ExportItemError> Failures
         {
@@ -182,7 +191,7 @@ namespace PstBuilder.Messaging
             _rollThreshold = Math.Min(requested, SafeMaxPartBytes);
             _partIndex = startPartIndex;
             _output = _openOutput(_partIndex);
-            _store = new StoreWriter { StoreDisplayName = _displayName };
+            _store = new StoreWriter { StoreDisplayName = _displayName, CaseSensitiveFolderNames = _caseSensitiveFolderNames };
             _store.Begin(_output);
             _queue = Channel.CreateBounded<WorkItem>(new BoundedChannelOptions(queueCapacity)
             {
@@ -560,7 +569,7 @@ namespace PstBuilder.Messaging
         {
             _partIndex++;
             _output = _openOutput(_partIndex);
-            _store = new StoreWriter { StoreDisplayName = _displayName };
+            _store = new StoreWriter { StoreDisplayName = _displayName, CaseSensitiveFolderNames = _caseSensitiveFolderNames };
             _store.Begin(_output);
             _currentPartCounted = false;
             foreach (var (path, kind) in _specialFolders)
