@@ -122,6 +122,8 @@ namespace PstBuilder.Messaging
         public const ushort SenderAddressType = 0x0C1E;     // PtypString
         public const ushort SenderSmtpAddress = 0x5D01;     // PtypString
         public const ushort SentRepresentingSmtpAddress = 0x5D02; // PtypString
+        public const ushort SmtpAddress = 0x39FE;           // PtypString (recipient row)
+        public const ushort RecipientEntryId = 0x5FF7;      // PtypBinary (recipient row)
         public const ushort RecipientTrackStatus = 0x5FFF;  // PtypInteger32 (an attendee's answer)
         public const ushort SentRepresentingEmailAddress = 0x0065; // PtypString
         public const ushort SenderName = 0x0C1A;            // PtypString
