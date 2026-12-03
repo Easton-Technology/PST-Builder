@@ -980,6 +980,13 @@ namespace PstBuilder.Messaging
 
         private void BuildNameToIdMap()
         {
+            // libpff refuses a store whose GUID or entry stream is empty, and stores written by Outlook always
+            // have both. When either would be empty (plain mail, or only PS_MAPI/PS_PUBLIC_STRINGS names), seed
+            // one standard named property: PidLidReminderSet (PSETID_Common, 0x8503). Added last, so NPIDs
+            // already handed out are unchanged.
+            if (_named.GuidStream().Length == 0 || _named.EntryStream().Length == 0)
+                _named.Resolve(NamedProperty.Bool(PropertySets.Common, 0x8503, false));
+
             var pc = new PropertyContextBuilder()
                 .Add(Property.Int32(PropertyTags.NameidBucketCount, NamedPropertyRegistry.BucketCount))
                 .Add(Property.Binary(PropertyTags.NameidStreamGuid, _named.GuidStream()))
