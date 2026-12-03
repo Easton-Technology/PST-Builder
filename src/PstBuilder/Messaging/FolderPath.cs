@@ -41,6 +41,9 @@ namespace PstBuilder.Messaging
                 : path.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
         }
 
+        // True for a path built by FromNames: its names are exact, case included.
+        internal static bool IsExact(string? path) => !string.IsNullOrEmpty(path) && path![0] == ExactSeparator;
+
         // The key a folder is remembered under: its names, joined so that no name can run into the next.
         internal static string Key(string parentKey, string name) =>
             parentKey.Length == 0 ? name : parentKey + ExactSeparator + name;

@@ -92,6 +92,17 @@ namespace PstBuilder.Messaging
         private FolderState _topState = null!, _deletedState = null!, _finderState = null!, _searchRoot = null!;
         private readonly List<FolderState> _allFolders = new List<FolderState>();
         private readonly Dictionary<string, FolderState> _folderByPath = new Dictionary<string, FolderState>(StringComparer.OrdinalIgnoreCase);
+        // With CaseSensitiveFolderNames: folders named by FolderPath.FromNames whose names differ only in
+        // case from a folder already in _folderByPath (e.g. "Case" and "case"), kept as folders of their own.
+        private readonly Dictionary<string, FolderState> _folderByExactPath = new Dictionary<string, FolderState>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// When true, folder paths built by <see cref="FolderPath.FromNames"/> compare case-sensitively, so
+        /// sibling folders "Case" and "case" from a source that allows them stay two folders. Default false:
+        /// names compare case-insensitively, as Outlook does when it creates folders. Plain string paths
+        /// always compare case-insensitively.
+        /// </summary>
+        public bool CaseSensitiveFolderNames { get; set; }
         private readonly Dictionary<SpecialFolder, FolderState> _specialFolders = new Dictionary<SpecialFolder, FolderState>();
         private uint _nextFolderIdx;
         private uint _nextMessageIdx;
@@ -157,6 +168,7 @@ namespace PstBuilder.Messaging
         public FolderState GetOrCreateFolder(string path, string? containerClass = null)
         {
             var segments = FolderPath.Split(path ?? string.Empty);
+            bool exact = CaseSensitiveFolderNames && FolderPath.IsExact(path);
             var current = _topState;
             var key = string.Empty;
             foreach (var segment in segments)
@@ -166,6 +178,15 @@ namespace PstBuilder.Messaging
                 {
                     next = NewChild(current, segment, null);
                     _folderByPath[key] = next;
+                }
+                else if (exact && (next.ParentNid.Value != current.Nid.Value || !string.Equals(next.Name, segment, StringComparison.Ordinal)))
+                {
+                    // Same name but for case (here or at a parent level): a folder of its own.
+                    if (!_folderByExactPath.TryGetValue(key, out next))
+                    {
+                        next = NewChild(current, segment, null);
+                        _folderByExactPath[key] = next;
+                    }
                 }
                 current = next;
             }

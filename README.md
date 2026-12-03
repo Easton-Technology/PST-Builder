@@ -449,7 +449,8 @@ Compared with the original [PST Builder](https://github.com/ml-ls/PST-Builder) 1
   rows (20,000) they are kept in a temporary file until the file is completed. The listing of one folder
   is still built in memory, so a single folder with a very large number of messages needs memory for it.
 - **Exact folder names.** `FolderPath.FromNames("Projects/2026")` names a folder with a slash in its
-  name; a plain path string still splits on `/` and `\`.
+  name; a plain path string still splits on `/` and `\`. Names compare case-insensitively unless
+  `CaseSensitiveFolderNames` is set, which keeps `FromNames("Case")` and `FromNames("case")` apart.
 - **A resumed export keeps its standard-folder roles**, which a resumable export saves next to its first
   part (`name.pst.roles`) until it completes.
 - **Replying works as in the original mailbox**: sender and recipients carry the address type, entry id
