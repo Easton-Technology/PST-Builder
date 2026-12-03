@@ -71,6 +71,12 @@ namespace PstBuilder.Messaging
         public int MaxRowsInMemory { get; set; } = 20000;
 
         /// <summary>
+        /// Folder for that temporary file. Null (the default) means the system temp folder. The rows hold
+        /// subjects and names, so a caller that keeps mail inside one folder (e.g. next to the output) sets it.
+        /// </summary>
+        public string? SpoolDirectory { get; set; }
+
+        /// <summary>
         /// True when undoing a failed item itself failed, so the output may hold part of that item. The
         /// file can then not be completed into a valid store.
         /// </summary>
@@ -312,7 +318,7 @@ namespace PstBuilder.Messaging
         // Moves the rows held in memory to the temporary file, folder by folder.
         private void SpoolRows()
         {
-            _rowSpool ??= new RowSpool();
+            _rowSpool ??= new RowSpool(SpoolDirectory);
             foreach (var folder in _allFolders)
             {
                 if (folder.Rows.Count == 0) continue;

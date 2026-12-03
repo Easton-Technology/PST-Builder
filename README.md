@@ -448,6 +448,8 @@ Compared with the original [PST Builder](https://github.com/ml-ls/PST-Builder) 1
 - **Large mailboxes use bounded memory for the folder listings**: beyond `StoreWriter.MaxRowsInMemory`
   rows (20,000) they are kept in a temporary file until the file is completed. The listing of one folder
   is still built in memory, so a single folder with a very large number of messages needs memory for it.
+  `SpoolDirectory` puts that file in a folder of your choice instead of the system temp folder; a
+  spool is never left behind on Unix, and stale ones are swept on Windows.
 - **Exact folder names.** `FolderPath.FromNames("Projects/2026")` names a folder with a slash in its
   name; a plain path string still splits on `/` and `\`.
 - **A resumed export keeps its standard-folder roles**, which a resumable export saves next to its first

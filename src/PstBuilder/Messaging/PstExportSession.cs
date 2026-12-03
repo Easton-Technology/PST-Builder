@@ -123,6 +123,21 @@ namespace PstBuilder.Messaging
         /// </summary>
         public bool StopOnItemError { get; set; }
 
+        private volatile string? _spoolDirectory;
+
+        /// <summary>
+        /// Folder for the temporary file that holds folder-listing rows past
+        /// <see cref="StoreWriter.MaxRowsInMemory"/> (subjects and names). Null (the default) means the
+        /// system temp folder. Set it before adding items, e.g. to a folder beside the output, so no mail
+        /// data is written elsewhere. Stale spool files left there by a killed process are swept when a spool
+        /// is opened.
+        /// </summary>
+        public string? SpoolDirectory
+        {
+            get => _spoolDirectory;
+            set { _spoolDirectory = value; _store.SpoolDirectory = value; }
+        }
+
         /// <summary>The items that could not be written so far and were left out.</summary>
         public IReadOnlyList<ExportItemError> Failures
         {
@@ -182,7 +197,7 @@ namespace PstBuilder.Messaging
             _rollThreshold = Math.Min(requested, SafeMaxPartBytes);
             _partIndex = startPartIndex;
             _output = _openOutput(_partIndex);
-            _store = new StoreWriter { StoreDisplayName = _displayName };
+            _store = new StoreWriter { StoreDisplayName = _displayName, SpoolDirectory = _spoolDirectory };
             _store.Begin(_output);
             _queue = Channel.CreateBounded<WorkItem>(new BoundedChannelOptions(queueCapacity)
             {
@@ -560,7 +575,7 @@ namespace PstBuilder.Messaging
         {
             _partIndex++;
             _output = _openOutput(_partIndex);
-            _store = new StoreWriter { StoreDisplayName = _displayName };
+            _store = new StoreWriter { StoreDisplayName = _displayName, SpoolDirectory = _spoolDirectory };
             _store.Begin(_output);
             _currentPartCounted = false;
             foreach (var (path, kind) in _specialFolders)
