@@ -361,9 +361,19 @@ namespace PstBuilder.Eml
                 // Inline linked resources (e.g. images referenced by cid: in the HTML body) live in
                 // BodyParts, not Attachments. Collect non-text parts that carry a Content-Id.
                 if (!(entity is MimePart part)) continue;
-                if (string.IsNullOrEmpty(part.ContentId)) continue;
-                if (part.ContentType.MediaType.Equals("text", StringComparison.OrdinalIgnoreCase)) continue;
-                result.Add((entity, true));
+                bool isText = part.ContentType.MediaType.Equals("text", StringComparison.OrdinalIgnoreCase);
+                if (!string.IsNullOrEmpty(part.ContentId) && !isText)
+                {
+                    result.Add((entity, true));
+                    continue;
+                }
+
+                // Any other leaf that is not the plain or HTML body would otherwise be lost: a bounce's
+                // message/delivery-status and text/rfc822-headers, a non-text part with neither
+                // Content-Disposition nor Content-ID. text/calendar is left to MapMeeting.
+                if (part is TextPart tp && (tp.IsPlain || tp.IsHtml)) continue;
+                if (part.ContentType.IsMimeType("text", "calendar")) continue;
+                result.Add((entity, false));
             }
             return result;
         }
