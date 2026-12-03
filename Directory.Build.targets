@@ -6,6 +6,13 @@
     package metadata; tests and samples opt out.
   -->
 
+  <!-- Pin the shipped libraries' package graph (versions + content hashes) in a committed
+       packages.lock.json per project. Placed before the fork's IsPackable=false below, so it still sees
+       the libraries (and src/PstBuilder.All) as packable; tests and samples opt out as before. -->
+  <PropertyGroup Condition="'$(IsPackable)' != 'false'">
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+
   <!--
     Fork: one package for the three libraries. The libraries are not packed on their own; their
     assemblies go into the package made by src/PstBuilder.All (see build/SinglePackage.targets). They
